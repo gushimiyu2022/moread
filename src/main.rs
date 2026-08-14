@@ -15,7 +15,7 @@ use stats::ReadingStats;
 use windows::{
     core::{w, BOOL, PCWSTR, PWSTR, Result},
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
                 Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U}, D2D1CreateFactory,
@@ -35,14 +35,15 @@ use windows::{
                 DWRITE_HIT_TEST_METRICS,
             },
             Dwm::{
-                DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_ENABLED,
+                DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
                 DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
             },
             Gdi::{
                 BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, EndPaint, GetDC, GetPixel, GetStockObject,
-                InvalidateRect, ReleaseDC, ScreenToClient, SetBkColor, SetDCBrushColor,
+                GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, ScreenToClient, SetBkColor, SetDCBrushColor,
                 SetTextColor, PAINTSTRUCT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
                 DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
+                MONITORINFO, MONITOR_DEFAULTTONEAREST,
             },
             Imaging::{
                 CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -52,6 +53,7 @@ use windows::{
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
             LibraryLoader::GetModuleHandleW,
+            Threading::CreateMutexW,
         },
         UI::Shell::{
             DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
@@ -64,7 +66,7 @@ use windows::{
             AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
             GetClientRect, GetDlgItem,
-            GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+            FindWindowW, GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetMessageW, GetSystemMetrics,
             GetMenuItemCount, GetWindowLongPtrW, GetWindowRect,
             GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
             IsIconic, IsWindowVisible, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, SendMessageW,
@@ -117,6 +119,7 @@ const CMD_BOOKMARK_BASE: usize = 60_000;
 const CMD_BOOKMARK_LIMIT: usize = 65_000;
 const WM_BOOK_READY: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+const WM_SINGLE_INSTANCE: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 
 struct Paragraph {
@@ -184,6 +187,12 @@ struct ReaderState {
     mouse_left_down: bool,
     mouse_right_down: bool,
     mouse_chord_triggered: bool,
+    search_query: String,
+    search_paragraph: usize,
+    search_offset: usize,
+    fullscreen: bool,
+    fullscreen_rect: RECT,
+    fullscreen_was_frameless: bool,
 }
 
 thread_local! {
@@ -191,6 +200,7 @@ thread_local! {
     static SETTINGS_CONTEXT: RefCell<Option<SettingsContext>> = const { RefCell::new(None) };
     static PICKER_CONTEXT: RefCell<Option<PickerContext>> = const { RefCell::new(None) };
     static ANNOTATION_CONTEXT: RefCell<Option<AnnotationDialogContext>> = const { RefCell::new(None) };
+    static INPUT_CONTEXT: RefCell<Option<InputDialogContext>> = const { RefCell::new(None) };
 }
 
 struct SettingsContext {
@@ -210,6 +220,14 @@ struct PickerContext {
 struct AnnotationDialogContext {
     main: HWND,
     selection: TextSelection,
+}
+
+#[derive(Clone, Copy)]
+enum InputDialogKind { Search, Progress }
+
+struct InputDialogContext {
+    main: HWND,
+    kind: InputDialogKind,
 }
 
 fn make_paragraphs(values: impl IntoIterator<Item = BookBlock>, first_line_indent: bool) -> Vec<Paragraph> {
@@ -296,8 +314,20 @@ unsafe fn create_text_format(factory: &IDWriteFactory, config: &AppConfig) -> Re
     Ok(format)
 }
 
+unsafe fn create_toc_format(factory: &IDWriteFactory, config: &AppConfig) -> Result<IDWriteTextFormat> {
+    let font_face = wide_null(&config.font_face);
+    let format = unsafe { factory.CreateTextFormat(
+        PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, config.font_size.clamp(14.0, 22.0), w!("zh-CN"),
+    )? };
+    unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?; }
+    Ok(format)
+}
+
 unsafe fn apply_display_config(state: &mut ReaderState) -> Result<()> {
     state.text_format = unsafe { create_text_format(&state.dwrite_factory, &state.config)? };
+    state.toc_format = unsafe { create_toc_format(&state.dwrite_factory, &state.config)? };
+    state.toc_layouts.fill(None);
     for paragraph in &mut state.paragraphs {
         if paragraph.image.is_some() {
             paragraph.layout = None;
@@ -340,12 +370,7 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?
     };
     let text_format = unsafe { create_text_format(&dwrite_factory, &config)? };
-    let toc_format = unsafe {
-        dwrite_factory.CreateTextFormat(
-            w!("宋体"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, 15.0, w!("zh-CN"),
-        )?
-    };
+    let toc_format = unsafe { create_toc_format(&dwrite_factory, &config)? };
     let progress_format = unsafe {
         let format = dwrite_factory.CreateTextFormat(
             w!("宋体"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -408,6 +433,12 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
         mouse_left_down: false,
         mouse_right_down: false,
         mouse_chord_triggered: false,
+        search_query: String::new(),
+        search_paragraph: 0,
+        search_offset: 0,
+        fullscreen: false,
+        fullscreen_rect: RECT::default(),
+        fullscreen_was_frameless: false,
     };
     rebuild_offsets(&mut state);
     rebuild_text_counts(&mut state);
@@ -424,6 +455,9 @@ fn set_document(state: &mut ReaderState, document: BookDocument) {
     state.chapters = document.chapters;
     state.toc_layouts = vec![None; state.chapters.len()];
     state.toc_scroll = 0;
+    state.search_query.clear();
+    state.search_paragraph = 0;
+    state.search_offset = 0;
     state.paragraphs = make_paragraphs(document.paragraphs, state.config.first_line_indent);
     rebuild_text_counts(state);
     state.scroll_y = 0.0;
@@ -463,7 +497,7 @@ unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
         unsafe { let _ = SetMenu(hwnd, menu); }
     }
     unsafe {
-        let policy = if enabled { DWMNCRP_DISABLED } else { DWMNCRP_ENABLED };
+        let policy = if enabled { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY,
@@ -475,6 +509,13 @@ unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
             hwnd, None, 0, 0, 0, 0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         );
+        if !enabled {
+            let _ = DrawMenuBar(hwnd);
+            let _ = SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
         if have_old_client {
             let mut new_client = RECT::default();
             let mut new_origin = POINT::default();
@@ -525,6 +566,49 @@ unsafe fn toggle_frameless(hwnd: HWND) {
         slot.borrow().as_ref().map(|state| !state.config.frameless).unwrap_or(false)
     });
     unsafe { set_frameless(hwnd, enabled, true); }
+}
+
+unsafe fn toggle_fullscreen(hwnd: HWND) {
+    let entering = STATE.with(|slot| slot.borrow().as_ref().map(|state| !state.fullscreen).unwrap_or(false));
+    if entering {
+        let mut window_rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_err() { return; }
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return; }
+        let was_frameless = STATE.with(|slot| slot.borrow().as_ref()
+            .map(|state| state.config.frameless).unwrap_or(false));
+        STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
+            state.fullscreen = true;
+            state.fullscreen_rect = window_rect;
+            state.fullscreen_was_frameless = was_frameless;
+        });
+        if !was_frameless { unsafe { set_frameless(hwnd, true, false); } }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd, None, info.rcMonitor.left, info.rcMonitor.top,
+                info.rcMonitor.right - info.rcMonitor.left,
+                info.rcMonitor.bottom - info.rcMonitor.top,
+                SWP_NOZORDER,
+            );
+        }
+    } else {
+        let (rect, was_frameless) = STATE.with(|slot| {
+            let mut binding = slot.borrow_mut();
+            let Some(state) = binding.as_mut() else { return (RECT::default(), false); };
+            state.fullscreen = false;
+            (state.fullscreen_rect, state.fullscreen_was_frameless)
+        });
+        if !was_frameless { unsafe { set_frameless(hwnd, false, false); } }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd, None, rect.left, rect.top,
+                (rect.right - rect.left).max(200), (rect.bottom - rect.top).max(120),
+                SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, true); }
 }
 
 unsafe fn toggle_toc(hwnd: HWND) {
@@ -636,6 +720,8 @@ unsafe fn instant_hide(hwnd: HWND) {
 
 unsafe fn exit_application(hwnd: HWND) {
     unsafe {
+        let fullscreen = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.fullscreen).unwrap_or(false));
+        if fullscreen { toggle_fullscreen(hwnd); }
         persist_state(hwnd);
         let _ = KillTimer(Some(hwnd), 1);
         remove_tray_icon(hwnd);
@@ -1112,7 +1198,7 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
         let selection_brush = state.selection_brush.as_ref().unwrap().clone();
         let annotation_brush = state.annotation_brush.as_ref().unwrap().clone();
         let wic_factory = state.wic_factory.clone();
-        let selection = if state.annotation_mode { state.selection } else { None };
+        let selection = state.selection;
         let current_annotations: Vec<Annotation> = book_key(state).map(|key| {
             state.notes.annotations.iter().filter(|item| item.book == key).cloned().collect()
         }).unwrap_or_default();
@@ -1135,10 +1221,16 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
             for index in state.toc_scroll..end_row {
                 let indent = state.chapters[index].depth as f32 * 14.0;
                 if state.toc_layouts[index].is_none() {
-                    let text: Vec<u16> = state.chapters[index].title.encode_utf16().collect();
+                    let available = (TOC_WIDTH - 28.0 - indent).max(80.0);
+                    let max_chars = (available / state.config.font_size.clamp(14.0, 22.0)).floor().max(4.0) as usize;
+                    let title = &state.chapters[index].title;
+                    let display = if title.chars().count() > max_chars {
+                        title.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+                    } else { title.clone() };
+                    let text: Vec<u16> = display.encode_utf16().collect();
                     state.toc_layouts[index] = Some(unsafe {
                         state.dwrite_factory.CreateTextLayout(
-                            &text, &state.toc_format, (TOC_WIDTH - 28.0 - indent).max(80.0), TOC_ROW_HEIGHT,
+                            &text, &state.toc_format, available, TOC_ROW_HEIGHT,
                         )?
                     });
                 }
@@ -1276,15 +1368,42 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
         unsafe { target.PopAxisAlignedClip(); }
         if !state.config.frameless && state.path.is_some() && state.total_text_chars > 0 {
             let (read, total, percent) = reading_progress(state);
-            let label: Vec<u16> = format!("{read}/{total}　{percent:.1}%")
+            let label: Vec<u16> = format!("{percent:.1}%")
                 .encode_utf16().collect();
-            let progress_width = (width as f32 - 16.0).min(480.0).max(80.0);
+            let count_label: Vec<u16> = format!("{read}/{total}").encode_utf16().collect();
+            let progress_width = (width as f32 - 16.0).min(110.0).max(80.0);
+            let count_width = (width as f32 - progress_width - 28.0).min(240.0).max(0.0);
             let layout = unsafe {
                 state.dwrite_factory.CreateTextLayout(
                     &label, &state.progress_format, progress_width, 22.0,
                 )?
             };
+            let count_layout = unsafe {
+                state.dwrite_factory.CreateTextLayout(
+                    &count_label, &state.progress_format, count_width, 22.0,
+                )?
+            };
             unsafe {
+                if count_width > 0.0 {
+                    target.DrawTextLayout(
+                        Vector2 {
+                            X: (width as f32 - progress_width - count_width - 14.0).max(4.0),
+                            Y: reading_height + 2.0,
+                        },
+                        &count_layout,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+                target.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: (width as f32 - progress_width - 8.0).max(4.0),
+                        top: reading_height + 1.0,
+                        right: (width as f32 - 8.0).max(5.0),
+                        bottom: reading_height + 24.0,
+                    },
+                    &brush, 1.0, None,
+                );
                 target.DrawTextLayout(
                     Vector2 {
                         X: (width as f32 - progress_width - 8.0).max(4.0),
@@ -1373,6 +1492,13 @@ unsafe fn wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 unsafe fn click(hwnd: HWND, lparam: LPARAM) {
     let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    let progress_clicked = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+        let mut rect = RECT::default(); unsafe { let _ = GetClientRect(hwnd, &mut rect); }
+        let progress_width = ((rect.right - rect.left) as f32 - 16.0).min(110.0).max(80.0);
+        !state.config.frameless && state.path.is_some() && y as f32 >= state.viewport_height
+            && x as f32 >= ((rect.right - rect.left) as f32 - progress_width - 8.0).max(4.0)
+    }).unwrap_or(false));
+    if progress_clicked { unsafe { open_input_dialog(hwnd, InputDialogKind::Progress); } return; }
     STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut()
             && state.show_toc && x >= 0 && x < TOC_WIDTH as i32
@@ -1570,6 +1696,9 @@ unsafe fn commit_annotation(selection: TextSelection, note: String) {
         let (start, end) = selection.range();
         if start == end || note.trim().is_empty() { return; }
         let text = selected_text(state, selection);
+        let chapter = state.chapters.iter().rev()
+            .find(|chapter| chapter.paragraph <= selection.paragraph)
+            .map(|chapter| chapter.title.clone()).unwrap_or_else(|| "正文".to_owned());
         state.notes.annotations.push(Annotation {
             book,
             book_title: state.title.clone(),
@@ -1580,10 +1709,194 @@ unsafe fn commit_annotation(selection: TextSelection, note: String) {
             end,
             text,
             note: note.trim().to_owned(),
+            chapter,
         });
         state.notes.save();
         state.selection = None;
     });
+}
+
+unsafe fn jump_to_percent(hwnd: HWND, value: &str) -> bool {
+    let Ok(percent) = value.trim().trim_end_matches('%').trim().parse::<f32>() else { return false; };
+    if !(0.0..=100.0).contains(&percent) { return false; }
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        if state.offsets_dirty { rebuild_offsets(state); }
+        let target_chars = (state.total_text_chars as f32 * percent / 100.0).round() as usize;
+        let paragraph = state.text_prefix_chars.partition_point(|value| *value <= target_chars)
+            .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+        let start = state.text_prefix_chars.get(paragraph).copied().unwrap_or(0);
+        let end = state.text_prefix_chars.get(paragraph + 1).copied().unwrap_or(start);
+        let ratio = if end > start { (target_chars.saturating_sub(start)) as f32 / (end - start) as f32 } else { 0.0 };
+        let base = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+        state.scroll_y = base + state.paragraphs.get(paragraph).map(|item| item.height).unwrap_or(0.0) * ratio;
+        let total_height = state.offsets.last().copied().unwrap_or(0.0) + state.config.margin_top + state.config.margin_bottom;
+        state.scroll_y = state.scroll_y.clamp(0.0, (total_height - state.viewport_height).max(0.0));
+        mark_reading_activity(state);
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    true
+}
+
+unsafe fn find_next(hwnd: HWND, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() { return false; }
+    let needle: Vec<u16> = query.encode_utf16().map(|value| {
+        if (b'A' as u16..=b'Z' as u16).contains(&value) { value + 32 } else { value }
+    }).collect();
+    let found = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return false; };
+        if state.paragraphs.is_empty() { return false; }
+        if state.offsets_dirty { rebuild_offsets(state); }
+        if state.search_query != query {
+            state.search_query = query.to_owned();
+            let logical = (state.scroll_y - state.config.margin_top).max(0.0);
+            state.search_paragraph = state.offsets.partition_point(|offset| *offset <= logical)
+                .saturating_sub(1).min(state.paragraphs.len() - 1);
+            state.search_offset = 0;
+        }
+        let count = state.paragraphs.len();
+        for step in 0..=count {
+            let paragraph = (state.search_paragraph + step) % count;
+            let source = &state.paragraphs[paragraph].source;
+            let lowered: Vec<u16> = source.encode_utf16().map(|value| {
+                if (b'A' as u16..=b'Z' as u16).contains(&value) { value + 32 } else { value }
+            }).collect();
+            let start_utf16 = if step == 0 { state.search_offset } else { 0 };
+            if let Some(relative) = lowered.get(start_utf16.min(lowered.len())..)
+                .and_then(|text| text.windows(needle.len()).position(|window| window == needle.as_slice())) {
+                let start = start_utf16 + relative;
+                let end = start + needle.len();
+                state.selection = Some(TextSelection { paragraph, anchor: start, focus: end });
+                state.search_paragraph = paragraph;
+                state.search_offset = end;
+                state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+                mark_reading_activity(state);
+                return true;
+            }
+        }
+        false
+    });
+    if found { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
+    found
+}
+
+unsafe fn find_previous(hwnd: HWND, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() { return false; }
+    let needle: Vec<u16> = query.encode_utf16().map(|value| {
+        if (b'A' as u16..=b'Z' as u16).contains(&value) { value + 32 } else { value }
+    }).collect();
+    let found = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return false; };
+        if state.paragraphs.is_empty() { return false; }
+        if state.offsets_dirty { rebuild_offsets(state); }
+        let current_paragraph = state.selection.map(|item| item.paragraph).unwrap_or_else(|| {
+            let logical = (state.scroll_y - state.config.margin_top).max(0.0);
+            state.offsets.partition_point(|offset| *offset <= logical)
+                .saturating_sub(1).min(state.paragraphs.len() - 1)
+        });
+        let current_offset = state.selection.filter(|_| state.search_query == query)
+            .map(|item| item.range().0).unwrap_or(usize::MAX);
+        state.search_query = query.to_owned();
+        let count = state.paragraphs.len();
+        for step in 0..=count {
+            let paragraph = (current_paragraph + count - (step % count)) % count;
+            let source: Vec<u16> = state.paragraphs[paragraph].source.encode_utf16().map(|value| {
+                if (b'A' as u16..=b'Z' as u16).contains(&value) { value + 32 } else { value }
+            }).collect();
+            let limit = if step == 0 { current_offset.min(source.len()) } else { source.len() };
+            if let Some(start) = source[..limit].windows(needle.len())
+                .rposition(|window| window == needle.as_slice()) {
+                state.selection = Some(TextSelection { paragraph, anchor: start, focus: start + needle.len() });
+                state.search_paragraph = paragraph;
+                state.search_offset = start + needle.len();
+                state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+                mark_reading_activity(state);
+                return true;
+            }
+        }
+        false
+    });
+    if found { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
+    found
+}
+
+unsafe fn open_input_dialog(main: HWND, kind: InputDialogKind) {
+    if INPUT_CONTEXT.with(|slot| slot.borrow().is_some()) { return; }
+    INPUT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(InputDialogContext { main, kind }));
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    unsafe { let _ = GetClientRect(main, &mut client); let _ = ClientToScreen(main, &mut origin); }
+    let content_left = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+        if state.show_toc { TOC_WIDTH as i32 } else { 0 }
+    }).unwrap_or(0));
+    let content_width = (client.right - client.left - content_left).max(180);
+    let content_height = STATE.with(|slot| slot.borrow().as_ref()
+        .map(|state| state.viewport_height as i32).unwrap_or(client.bottom - client.top)).max(100);
+    let (title, preferred_width) = match kind { InputDialogKind::Search => ("搜索", 460), InputDialogKind::Progress => ("跳转到阅读进度", 340) };
+    let width = preferred_width.min(content_width);
+    let height = 128.min(content_height);
+    let x = origin.x + content_left + (content_width - width) / 2;
+    let y = origin.y + (content_height - height) / 2;
+    let title = wide_null(title);
+    if unsafe { CreateWindowExW(
+        WINDOW_EX_STYLE::default(), w!("MoreadInputWindow"), PCWSTR(title.as_ptr()),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, width, height, Some(main), None, Some(HINSTANCE(module.0)), None,
+    ) }.is_err() { INPUT_CONTEXT.with(|slot| *slot.borrow_mut() = None); }
+}
+
+unsafe extern "system" fn input_dialog_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            let kind = INPUT_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.kind));
+            let mut rect = RECT::default(); unsafe { let _ = GetClientRect(window, &mut rect); }
+            let width = (rect.right - rect.left).max(160);
+            let (label, initial) = match kind {
+                Some(InputDialogKind::Search) => ("搜索正文", STATE.with(|slot| slot.borrow().as_ref().map(|s| s.search_query.clone()).unwrap_or_default())),
+                _ => ("输入百分比（0–100）", String::new()),
+            };
+            unsafe {
+                let _ = create_control(window, w!("STATIC"), label, WS_CHILD | WS_VISIBLE, 12, 10, width - 24, 20, 0);
+                let button_space = if matches!(kind, Some(InputDialogKind::Search)) { 184 } else { 98 };
+                if let Ok(edit) = create_control(window, w!("EDIT"), &initial, WS_CHILD | WS_VISIBLE | WS_BORDER |
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32), 12, 32, width - button_space - 12, 27, 3201) { let _ = SetFocus(Some(edit)); }
+                if matches!(kind, Some(InputDialogKind::Search)) {
+                    let _ = create_control(window, w!("BUTTON"), "上一个", WS_CHILD | WS_VISIBLE, width - 184, 31, 80, 29, 2);
+                    let _ = create_control(window, w!("BUTTON"), "下一个", WS_CHILD | WS_VISIBLE, width - 98, 31, 86, 29, 1);
+                } else {
+                    let _ = create_control(window, w!("BUTTON"), "跳转", WS_CHILD | WS_VISIBLE, width - 98, 31, 86, 29, 1);
+                }
+                let _ = create_control(window, w!("STATIC"), "", WS_CHILD | WS_VISIBLE, 12, 67, width - 24, 20, 3202);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            if matches!(wparam.0 & 0xffff, 1 | 2) {
+                let command = wparam.0 & 0xffff;
+                let value = unsafe { control_text(window, 3201) };
+                let context = INPUT_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| (item.main, item.kind)));
+                if let Some((main, kind)) = context {
+                    let ok = match kind {
+                        InputDialogKind::Search if command == 2 => unsafe { find_previous(main, &value) },
+                        InputDialogKind::Search => unsafe { find_next(main, &value) },
+                        InputDialogKind::Progress => unsafe { jump_to_percent(main, &value) },
+                    };
+                    if matches!(kind, InputDialogKind::Progress) && ok { unsafe { let _ = DestroyWindow(window); } }
+                    else if !ok { if let Ok(status) = unsafe { GetDlgItem(Some(window), 3202) } { let text = wide_null(if matches!(kind, InputDialogKind::Search) { "未找到匹配内容" } else { "请输入 0 到 100 之间的数字" }); unsafe { let _ = SetWindowTextW(status, PCWSTR(text.as_ptr())); } } }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => { unsafe { let _ = DestroyWindow(window); } LRESULT(0) }
+        WM_DESTROY => { INPUT_CONTEXT.with(|slot| *slot.borrow_mut() = None); LRESULT(0) }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
 }
 
 unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
@@ -1802,7 +2115,7 @@ unsafe fn populate_settings(window: HWND, kind: usize) -> Result<()> {
             create_control(window, w!("STATIC"), "隐藏后可单击 Windows 托盘中的“摸读 moread”图标恢复。", WS_CHILD | WS_VISIBLE, 50, 192, 410, 42, 0)?;
         },
         _ => unsafe {
-            let keys = "F10　显示/隐藏目录\r\nF12　显示/隐藏边框与导航\r\nESC　隐藏窗口\r\nCtrl + O　打开书籍\r\nCtrl + + / -　放大/缩小字体\r\n方向键　滚动正文\r\nCtrl + ← / →　上一章/下一章";
+            let keys = "F10　显示/隐藏目录\r\nF11　进入/退出全屏\r\nF12　显示/隐藏边框与导航\r\nESC　隐藏窗口\r\nCtrl + O　打开书籍\r\nCtrl + + / -　放大/缩小字体\r\n方向键　滚动正文\r\nCtrl + ← / →　上一章/下一章";
             create_control(window, w!("STATIC"), keys, WS_CHILD | WS_VISIBLE, 32, 28, 400, 260, 0)?;
         },
     }
@@ -2345,12 +2658,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 501 => unsafe {
                     MessageBoxW(
                         Some(hwnd),
-                        w!("摸读支持 EPUB 与 TXT。\n\nF9：开启/关闭批注模式\nF10：显示/隐藏目录\nF12：显示/隐藏边框与导航\nESC：隐藏窗口（从托盘恢复）\nCtrl+O：打开书籍\n方向键：滚动正文\nCtrl+方向键：切换章节\nCtrl++ / Ctrl+-：调整字号\n\n加密 DRM 文件需要由书籍提供方授权解密后才能阅读。"),
+                        w!("摸读支持 EPUB 与 TXT。\n\nF9：开启/关闭批注模式\nF10：显示/隐藏目录\nF11：进入/退出全屏\nF12：显示/隐藏边框与导航\nESC：隐藏窗口（从托盘恢复）\nCtrl+O：打开书籍\nCtrl+F：搜索正文\n方向键：滚动正文\nCtrl+方向键：切换章节\nCtrl++ / Ctrl+-：调整字号\n点击右下角进度：按百分比跳转\n\n加密 DRM 文件需要由书籍提供方授权解密后才能阅读。"),
                         w!("摸读使用帮助"), MB_OK,
                     );
                 },
                 502 => unsafe {
-                    MessageBoxW(Some(hwnd), w!("摸读 moread\n轻量、便携的 EPUB / TXT 阅读器\nRust + DirectWrite + WIC"), w!("关于摸读"), MB_OK);
+                    MessageBoxW(
+                        Some(hwnd),
+                        w!("摸读 moread\n\n上班的时间是如此难以度过，好险这个世界还有文学。\n\nCopyright © 2026 moread\n\n问题反馈与交流联系\ngulexisi@gmail.com"),
+                        w!("关于摸读"),
+                        MB_OK,
+                    );
                 },
                 _ => {}
             }
@@ -2360,6 +2678,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             let ctrl = unsafe { GetKeyState(0x11) } < 0;
             match (ctrl, wparam.0) {
                 (_, 0x79) => unsafe { toggle_toc(hwnd); },       // F10
+                (_, 0x7a) => unsafe { toggle_fullscreen(hwnd); }, // F11
                 (_, 0x78) => {
                     STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
                         state.annotation_mode = !state.annotation_mode;
@@ -2378,6 +2697,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     if hides { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
                 }
                 (true, 0x4f) => if let Some(path) = unsafe { choose_book(hwnd) } { begin_load(hwnd, path); },
+                (true, 0x46) => unsafe { open_input_dialog(hwnd, InputDialogKind::Search); },
                 (true, 0xbb | 0x6b) => unsafe { zoom_text(hwnd, 1.0); },
                 (true, 0xbd | 0x6d) => unsafe { zoom_text(hwnd, -1.0); },
                 (true, 0x25) => unsafe { jump_chapter(hwnd, -1); },
@@ -2402,6 +2722,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 WM_RBUTTONUP => unsafe { show_tray_menu(hwnd); },
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_SINGLE_INSTANCE => {
+            unsafe { restore_from_tray(hwnd); }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -2467,6 +2791,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 
 fn main() -> Result<()> {
     unsafe {
+        let _single_instance = CreateMutexW(None, false, w!("Local\\MoreadRustSingleInstance"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for _ in 0..40 {
+                if let Ok(existing) = FindWindowW(w!("MoreadRustWindow"), None) {
+                    let _ = PostMessageW(Some(existing), WM_SINGLE_INSTANCE, WPARAM(0), LPARAM(0));
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(());
+        }
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let mut config = AppConfig::load();
         if !config.progress_bar_reserved {
@@ -2525,6 +2860,14 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&annotation_class);
+        let input_class = WNDCLASSW {
+            lpfnWndProc: Some(input_dialog_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("MoreadInputWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&input_class);
         let directory_class = WNDCLASSW {
             lpfnWndProc: Some(directory_proc),
             hInstance: instance,

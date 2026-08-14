@@ -12,6 +12,7 @@ pub struct Annotation {
     pub end: usize,
     pub text: String,
     pub note: String,
+    pub chapter: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

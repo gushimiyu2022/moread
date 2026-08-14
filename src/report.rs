@@ -35,7 +35,7 @@ h1{margin:0;font-size:30px}.muted{color:var(--muted)}.card{background:#fff;borde
 .day{width:12px;height:12px;border-radius:2px;background:#edf2f8}.day[data-l="1"]{background:#e8f2ff}.day[data-l="2"]{background:#d5e7ff}.day[data-l="3"]{background:#bbd8ff}.day[data-l="4"]{background:#9bc5ff}.day[data-l="5"]{background:#75adf8}.day[data-l="6"]{background:#4d93ed}.day[data-l="7"]{background:#2879df}.day[data-l="8"]{background:#1061c4}.day[data-l="9"]{background:#06499a}
 .legend{display:flex;align-items:center;justify-content:end;gap:5px;margin-top:10px}.legend i{display:block;width:12px;height:12px;border-radius:2px}
 .book{padding:0;overflow:hidden}.book summary{cursor:pointer;list-style:none;padding:18px 22px;display:flex;justify-content:space-between;gap:18px;align-items:center}.book summary::-webkit-details-marker{display:none}.book[open] summary{border-bottom:1px solid var(--line)}
-.book-title{font-size:17px;font-weight:700}.book-body{padding:8px 22px 22px}.section-title{font-weight:700;margin:16px 0 8px}.note{border-left:3px solid #71a9f7;background:#f7faff;padding:10px 13px;margin:8px 0;border-radius:0 7px 7px 0}.quote{color:#33425b}.comment{margin-top:5px}.bookmark{padding:7px 0;border-bottom:1px dashed var(--line)}.empty{text-align:center;padding:40px;color:var(--muted)}
+.book-title{font-size:17px;font-weight:700}.book-body{padding:8px 22px 22px}.section-title{font-weight:700;margin:16px 0 8px}.note{border-left:3px solid #71a9f7;background:#f7faff;padding:10px 13px;margin:8px 0;border-radius:0 7px 7px 0}.note-source{color:var(--muted);font-size:12px;margin-bottom:4px}.quote{color:#33425b}.comment{margin-top:5px}.bookmark{padding:7px 0;border-bottom:1px dashed var(--line)}.empty{text-align:center;padding:40px;color:var(--muted)}
 @media(max-width:640px){main{padding:24px 14px}.hero{display:block}.summary{gap:16px;flex-wrap:wrap}}
 </style></head><body><main><div class="hero"><div><h1>摸读 · 阅读报告</h1><div class="muted" id="generated"></div></div></div>
 <section class="card"><h2>过去一年的阅读</h2><div class="summary"><div><b id="days">0</b><span class="muted">阅读天数</span></div><div><b id="total">0 分钟</b><span class="muted">累计时长</span></div><div><b id="books">0</b><span class="muted">阅读书籍</span></div></div><div class="heat-wrap"><div class="calendar"><div></div><div class="months" id="months"></div><div class="weekdays"><span>周一</span><span>周三</span><span>周五</span></div><div class="heat" id="heat"></div></div></div><div class="legend"><span class="muted">5 分钟以内</span><i style="background:#e8f2ff"></i><i style="background:#bbd8ff"></i><i style="background:#75adf8"></i><i style="background:#2879df"></i><i style="background:#06499a"></i><span class="muted">4 小时以上</span></div></section>
@@ -57,7 +57,7 @@ for(const a of DATA.annotations||[])get(a.book,a.book_title||name(a.book)).annot
 for(const b of DATA.bookmarks||[])get(b.book,b.book_title||name(b.book)).bookmarks.push(b);
 const list=document.getElementById('book-list'),ordered=Object.values(groups).sort((a,b)=>b.seconds-a.seconds);
 if(!ordered.length)list.innerHTML='<div class="card empty">还没有可生成报告的阅读记录</div>';
-for(const b of ordered){const el=document.createElement('details');el.className='card book';const notes=b.annotations.map(a=>`<div class="note"><div class="quote">“${esc(a.text)}”</div><div class="comment">${esc(a.note)}</div></div>`).join('')||'<div class="muted">暂无批注</div>';const marks=b.bookmarks.map(m=>`<div class="bookmark">${esc(m.label)}</div>`).join('')||'<div class="muted">暂无书签</div>';el.innerHTML=`<summary><span class="book-title">${esc(b.title)}</span><span>${fmt(b.seconds)} · ${b.annotations.length} 条批注 · ${b.bookmarks.length} 个书签</span></summary><div class="book-body"><div class="section-title">批注</div>${notes}<div class="section-title">书签</div>${marks}</div>`;list.appendChild(el)}
+for(const b of ordered){const el=document.createElement('details');el.className='card book';const notes=b.annotations.map(a=>`<div class="note"><div class="note-source">来源章节：${esc(a.chapter||'未记录')}</div><div class="quote">“${esc(a.text)}”</div><div class="comment">${esc(a.note)}</div></div>`).join('')||'<div class="muted">暂无批注</div>';const marks=b.bookmarks.map(m=>`<div class="bookmark">${esc(m.label)}</div>`).join('')||'<div class="muted">暂无书签</div>';el.innerHTML=`<summary><span class="book-title">${esc(b.title)}</span><span>${fmt(b.seconds)} · ${b.annotations.length} 条批注 · ${b.bookmarks.length} 个书签</span></summary><div class="book-body"><div class="section-title">批注</div>${notes}<div class="section-title">书签</div>${marks}</div>`;list.appendChild(el)}
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -72,7 +72,8 @@ mod tests {
         let mut notes = NotesStore::default();
         notes.annotations.push(Annotation {
             book: "report-test.epub".into(), book_title: "报告测试书".into(),
-            text: "选中的原文".into(), note: "这里是批注".into(), ..Default::default()
+            text: "选中的原文".into(), note: "这里是批注".into(), chapter: "第一章".into(),
+            ..Default::default()
         });
         let path = generate(&mut stats, &notes).expect("report should be generated");
         let html = fs::read_to_string(path).expect("report should be readable");
@@ -81,5 +82,7 @@ mod tests {
         assert!(html.contains("4 小时以上"));
         assert!(html.contains("报告测试书"));
         assert!(html.contains("这里是批注"));
+        assert!(html.contains("来源章节"));
+        assert!(html.contains("第一章"));
     }
 }
