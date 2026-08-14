@@ -1,0 +1,33 @@
+# Rust / Cargo build output
+/target/
+**/*.rs.bk
+
+# Local reader data (keep the release directory itself)
+/release/**/backend/*
+!/release/**/backend/.gitkeep
+
+# Logs, temporary files, and crash/debug artifacts
+*.log
+*.tmp
+*.temp
+*.dmp
+*.pdb
+*.ilk
+*.exp
+*.bak
+~$*
+
+# Editors and IDEs
+/.vs/
+/.vscode/
+/.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+

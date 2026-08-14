@@ -1,0 +1,2564 @@
+#![windows_subsystem = "windows"]
+
+mod book;
+mod config;
+mod notes;
+mod report;
+mod stats;
+mod storage;
+
+use std::{cell::RefCell, path::PathBuf, ptr::null_mut, sync::OnceLock, thread, time::{Duration, Instant}};
+use book::{load_book, BookBlock, BookDocument, Chapter};
+use config::AppConfig;
+use notes::{Annotation, Bookmark, NotesStore};
+use stats::ReadingStats;
+use windows::{
+    core::{w, BOOL, PCWSTR, PWSTR, Result},
+    Win32::{
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Direct2D::{
+                Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U}, D2D1CreateFactory,
+                D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+                D2D1_RENDER_TARGET_PROPERTIES, ID2D1Factory, ID2D1HwndRenderTarget,
+                ID2D1SolidColorBrush, ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+            },
+            DirectWrite::{
+                DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
+                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
+                IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
+                DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_GDI_CLASSIC,
+                DWRITE_HIT_TEST_METRICS,
+            },
+            Dwm::{
+                DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_ENABLED,
+                DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+            },
+            Gdi::{
+                BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, EndPaint, GetDC, GetPixel, GetStockObject,
+                InvalidateRect, ReleaseDC, ScreenToClient, SetBkColor, SetDCBrushColor,
+                SetTextColor, PAINTSTRUCT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+                DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
+            },
+            Imaging::{
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+                WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+            },
+        },
+        System::{
+            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::Shell::{
+            DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
+        },
+        UI::Controls::{CheckDlgButton, IsDlgButtonChecked, ShowScrollBar, BST_CHECKED},
+        UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus},
+        UI::WindowsAndMessaging::{
+            AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
+            DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
+            GetClientRect, GetDlgItem,
+            GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+            GetMenuItemCount, GetWindowLongPtrW, GetWindowRect,
+            GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
+            IsIconic, IsWindowVisible, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, SendMessageW,
+            RegisterClassW, SetCursor, SetForegroundWindow, TrackPopupMenu,
+            SetLayeredWindowAttributes, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos,
+            SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+            CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+            HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
+            IDC_CROSS, IDI_APPLICATION, LWA_ALPHA, MB_ICONERROR, MB_OK, MF_BYPOSITION,
+            MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+            LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX, LB_SETTOPINDEX,
+            LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+            SB_VERT,
+            BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, SW_HIDE, SW_SHOW,
+            SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_SETFONT,
+            WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL,
+            WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+            WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SIZE,
+            WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION,
+            WM_TIMER, TPM_NONOTIFY, TPM_RECURSE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_BORDER, WS_CHILD,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+            WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+        },
+        UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST},
+    },
+};
+use windows_numerics::Vector2;
+
+const ESTIMATED_HEIGHT: f32 = 58.0;
+const TOC_WIDTH: f32 = 276.0;
+const TOC_ROW_HEIGHT: f32 = 30.0;
+const PROGRESS_BAR_HEIGHT: f32 = 26.0;
+const CMD_OPEN: usize = 100;
+const CMD_EXIT: usize = 101;
+const CMD_TOGGLE_TOC: usize = 200;
+const CMD_SHOW_DIRECTORY: usize = 201;
+const CMD_ADD_BOOKMARK: usize = 600;
+const CMD_REPORT: usize = 301;
+const CMD_TRAY_SHOW: usize = 901;
+const CMD_TRAY_EXIT: usize = 902;
+const CMD_TOC_BASE: usize = 10_000;
+const CMD_TOC_LIMIT: usize = 60_000;
+const CMD_BOOKMARK_BASE: usize = 60_000;
+const CMD_BOOKMARK_LIMIT: usize = 65_000;
+const WM_BOOK_READY: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const TRAY_ID: u32 = 1;
+
+struct Paragraph {
+    source: String,
+    text: Vec<u16>,
+    layout: Option<IDWriteTextLayout>,
+    height: f32,
+    width: f32,
+    image: Option<Vec<u8>>,
+    bitmap: Option<ID2D1Bitmap>,
+    blank: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TextSelection {
+    paragraph: usize,
+    anchor: usize,
+    focus: usize,
+}
+
+impl TextSelection {
+    fn range(self) -> (usize, usize) { (self.anchor.min(self.focus), self.anchor.max(self.focus)) }
+    fn is_empty(self) -> bool { self.anchor == self.focus }
+}
+
+struct ReaderState {
+    d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
+    wic_factory: IWICImagingFactory,
+    text_format: IDWriteTextFormat,
+    toc_format: IDWriteTextFormat,
+    progress_format: IDWriteTextFormat,
+    rendering_params: IDWriteRenderingParams,
+    target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    toc_brush: Option<ID2D1SolidColorBrush>,
+    selection_brush: Option<ID2D1SolidColorBrush>,
+    annotation_brush: Option<ID2D1SolidColorBrush>,
+    paragraphs: Vec<Paragraph>,
+    offsets: Vec<f32>,
+    offsets_dirty: bool,
+    text_prefix_chars: Vec<usize>,
+    total_text_chars: usize,
+    title: String,
+    path: Option<PathBuf>,
+    chapters: Vec<Chapter>,
+    toc_layouts: Vec<Option<IDWriteTextLayout>>,
+    show_toc: bool,
+    toc_scroll: usize,
+    scroll_y: f32,
+    viewport_height: f32,
+    config: AppConfig,
+    menu: Option<windows::Win32::UI::WindowsAndMessaging::HMENU>,
+    toc_menu: Option<windows::Win32::UI::WindowsAndMessaging::HMENU>,
+    bookmark_menu: Option<windows::Win32::UI::WindowsAndMessaging::HMENU>,
+    notes: NotesStore,
+    annotation_mode: bool,
+    selection: Option<TextSelection>,
+    selecting: bool,
+    hover_annotation: Option<usize>,
+    tooltip: Option<HWND>,
+    toc_popup: Option<HWND>,
+    stats: ReadingStats,
+    last_reading_activity: Option<Instant>,
+    mouse_left_down: bool,
+    mouse_right_down: bool,
+    mouse_chord_triggered: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<ReaderState>> = const { RefCell::new(None) };
+    static SETTINGS_CONTEXT: RefCell<Option<SettingsContext>> = const { RefCell::new(None) };
+    static PICKER_CONTEXT: RefCell<Option<PickerContext>> = const { RefCell::new(None) };
+    static ANNOTATION_CONTEXT: RefCell<Option<AnnotationDialogContext>> = const { RefCell::new(None) };
+}
+
+struct SettingsContext {
+    main: HWND,
+    window: HWND,
+    kind: usize,
+    preview_text_color: u32,
+    preview_bg_color: u32,
+}
+
+struct PickerContext {
+    settings: HWND,
+    edit_id: i32,
+    cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+}
+
+struct AnnotationDialogContext {
+    main: HWND,
+    selection: TextSelection,
+}
+
+fn make_paragraphs(values: impl IntoIterator<Item = BookBlock>, first_line_indent: bool) -> Vec<Paragraph> {
+    values.into_iter().map(|block| match block {
+        BookBlock::Text(text) => {
+            let source = text.clone();
+            let blank = source.is_empty();
+            let display = if first_line_indent && !probable_heading(&text) { format!("　　{text}") } else { text };
+            Paragraph {
+                source, text: display.encode_utf16().collect(), layout: None,
+                height: ESTIMATED_HEIGHT, width: 0.0, image: None, bitmap: None,
+                blank,
+            }
+        }
+        BookBlock::Image { bytes, alt } => Paragraph {
+            source: alt.clone(), text: alt.encode_utf16().collect(), layout: None,
+            height: 320.0, width: 0.0, image: Some(bytes), bitmap: None,
+            blank: false,
+        },
+    }).collect()
+}
+
+fn probable_heading(value: &str) -> bool {
+    let value = value.trim();
+    let length = value.chars().count();
+    length <= 40 && (value.starts_with('第') || matches!(value, "序" | "序言" | "前言" | "引言" | "楔子" | "后记" | "尾声" | "附录"))
+}
+
+fn rebuild_offsets(state: &mut ReaderState) {
+    state.offsets.clear();
+    state.offsets.reserve(state.paragraphs.len() + 1);
+    state.offsets.push(0.0);
+    let mut total = 0.0;
+    for paragraph in &state.paragraphs {
+        total += paragraph.height;
+        state.offsets.push(total);
+    }
+    state.offsets_dirty = false;
+}
+
+fn rebuild_text_counts(state: &mut ReaderState) {
+    state.text_prefix_chars.clear();
+    state.text_prefix_chars.reserve(state.paragraphs.len() + 1);
+    state.text_prefix_chars.push(0);
+    let mut total = 0usize;
+    for paragraph in &state.paragraphs {
+        if paragraph.image.is_none() {
+            total += paragraph.source.chars().filter(|character| !character.is_whitespace()).count();
+        }
+        state.text_prefix_chars.push(total);
+    }
+    state.total_text_chars = total;
+}
+
+fn reading_progress(state: &ReaderState) -> (usize, usize, f32) {
+    let total = state.total_text_chars;
+    if total == 0 || state.paragraphs.is_empty() { return (0, total, 0.0); }
+    let reading_y = (state.scroll_y + state.viewport_height - state.config.margin_top).max(0.0);
+    let index = state.offsets.partition_point(|offset| *offset <= reading_y)
+        .saturating_sub(1).min(state.paragraphs.len() - 1);
+    let start = state.text_prefix_chars.get(index).copied().unwrap_or(0);
+    let end = state.text_prefix_chars.get(index + 1).copied().unwrap_or(start);
+    let height = state.paragraphs[index].height.max(1.0);
+    let local = (reading_y - state.offsets.get(index).copied().unwrap_or(0.0)).clamp(0.0, height);
+    let within = ((end - start) as f32 * local / height).round() as usize;
+    let read = (start + within).min(total);
+    (read, total, read as f32 * 100.0 / total as f32)
+}
+
+unsafe fn create_text_format(factory: &IDWriteFactory, config: &AppConfig) -> Result<IDWriteTextFormat> {
+    let font_face = wide_null(&config.font_face);
+    let format = unsafe {
+        factory.CreateTextFormat(
+            PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            config.font_size, w!("zh-CN"),
+        )?
+    };
+    unsafe {
+        format.SetWordWrapping(if config.word_wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
+        let line_height = (config.font_size * 1.28 + config.line_gap).max(config.font_size);
+        format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, config.font_size)?;
+    }
+    Ok(format)
+}
+
+unsafe fn apply_display_config(state: &mut ReaderState) -> Result<()> {
+    state.text_format = unsafe { create_text_format(&state.dwrite_factory, &state.config)? };
+    for paragraph in &mut state.paragraphs {
+        if paragraph.image.is_some() {
+            paragraph.layout = None;
+            paragraph.height = 320.0;
+            paragraph.width = 0.0;
+            continue;
+        }
+        if paragraph.blank && state.config.compress_blank_lines {
+            paragraph.layout = None;
+            paragraph.height = 0.0;
+            paragraph.width = 0.0;
+            continue;
+        }
+        let display = if state.config.first_line_indent && !probable_heading(&paragraph.source) {
+            format!("　　{}", paragraph.source)
+        } else {
+            paragraph.source.clone()
+        };
+        paragraph.text = display.encode_utf16().collect();
+        paragraph.layout = None;
+        paragraph.height = ESTIMATED_HEIGHT;
+        paragraph.width = 0.0;
+    }
+    state.target = None;
+    state.brush = None;
+    state.toc_brush = None;
+    state.selection_brush = None;
+    state.annotation_brush = None;
+    state.offsets_dirty = true;
+    rebuild_offsets(state);
+    Ok(())
+}
+
+unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
+    let d2d_factory: ID2D1Factory = unsafe {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?
+    };
+    let dwrite_factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    let wic_factory: IWICImagingFactory = unsafe {
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?
+    };
+    let text_format = unsafe { create_text_format(&dwrite_factory, &config)? };
+    let toc_format = unsafe {
+        dwrite_factory.CreateTextFormat(
+            w!("宋体"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 15.0, w!("zh-CN"),
+        )?
+    };
+    let progress_format = unsafe {
+        let format = dwrite_factory.CreateTextFormat(
+            w!("宋体"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 13.0, w!("zh-CN"),
+        )?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        format
+    };
+    let rendering_params = unsafe {
+        dwrite_factory.CreateCustomRenderingParams(
+            2.2,
+            1.15,
+            1.0,
+            DWRITE_PIXEL_GEOMETRY_RGB,
+            DWRITE_RENDERING_MODE_GDI_CLASSIC,
+        )?
+    };
+    let mut state = ReaderState {
+        d2d_factory,
+        dwrite_factory,
+        wic_factory,
+        text_format,
+        toc_format,
+        progress_format,
+        rendering_params,
+        target: None,
+        brush: None,
+        toc_brush: None,
+        selection_brush: None,
+        annotation_brush: None,
+        paragraphs: make_paragraphs(
+            [BookBlock::Text("欢迎使用摸读。请从“文件”菜单打开 EPUB 或 TXT。".to_owned())],
+            config.first_line_indent,
+        ),
+        offsets: Vec::new(),
+        offsets_dirty: true,
+        text_prefix_chars: Vec::new(),
+        total_text_chars: 0,
+        title: "欢迎使用摸读".into(),
+        path: None,
+        chapters: Vec::new(),
+        toc_layouts: Vec::new(),
+        show_toc: config.show_toc,
+        toc_scroll: 0,
+        scroll_y: 0.0,
+        viewport_height: 1.0,
+        config,
+        menu: None,
+        toc_menu: None,
+        bookmark_menu: None,
+        notes: NotesStore::load(),
+        annotation_mode: false,
+        selection: None,
+        selecting: false,
+        hover_annotation: None,
+        tooltip: None,
+        toc_popup: None,
+        stats: ReadingStats::load(),
+        last_reading_activity: None,
+        mouse_left_down: false,
+        mouse_right_down: false,
+        mouse_chord_triggered: false,
+    };
+    rebuild_offsets(&mut state);
+    rebuild_text_counts(&mut state);
+    Ok(state)
+}
+
+fn set_document(state: &mut ReaderState, document: BookDocument) {
+    let restoring = state.config.book_path.as_ref() == Some(&document.path);
+    let restore_index = if restoring { state.config.block_index } else { 0 };
+    let restore_offset = if restoring { state.config.block_offset.max(0.0) } else { 0.0 };
+    state.title = document.title;
+    state.path = Some(document.path.clone());
+    state.config.book_path = Some(document.path);
+    state.chapters = document.chapters;
+    state.toc_layouts = vec![None; state.chapters.len()];
+    state.toc_scroll = 0;
+    state.paragraphs = make_paragraphs(document.paragraphs, state.config.first_line_indent);
+    rebuild_text_counts(state);
+    state.scroll_y = 0.0;
+    state.offsets_dirty = true;
+    rebuild_offsets(state);
+    let index = restore_index.min(state.paragraphs.len().saturating_sub(1));
+    state.scroll_y = state.offsets.get(index).copied().unwrap_or(0.0) + restore_offset;
+    mark_reading_activity(state);
+}
+
+unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
+    let was_frameless = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(!enabled)
+    });
+    let mut old_client = RECT::default();
+    let mut old_origin = POINT::default();
+    let have_old_client = preserve_client
+        && unsafe { GetClientRect(hwnd, &mut old_client) }.is_ok()
+        && unsafe { ClientToScreen(hwnd, &mut old_origin) }.as_bool();
+    let menu = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return None; };
+        state.config.frameless = enabled;
+        let _ = state.config.save();
+        state.menu
+    });
+    let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if enabled {
+        // Remove the complete native non-client frame. Keeping only WS_CAPTION off
+        // leaves the thin resize frame visible along the top on Windows 10/11.
+        style &= !WS_OVERLAPPEDWINDOW.0;
+        style |= WS_POPUP.0;
+        unsafe { let _ = SetMenu(hwnd, None); }
+    } else {
+        style &= !WS_POPUP.0;
+        style |= WS_OVERLAPPEDWINDOW.0;
+        unsafe { let _ = SetMenu(hwnd, menu); }
+    }
+    unsafe {
+        let policy = if enabled { DWMNCRP_DISABLED } else { DWMNCRP_ENABLED };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&policy) as u32,
+        );
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let _ = SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+        if have_old_client {
+            let mut new_client = RECT::default();
+            let mut new_origin = POINT::default();
+            let mut window = RECT::default();
+            if GetClientRect(hwnd, &mut new_client).is_ok()
+                && ClientToScreen(hwnd, &mut new_origin).as_bool()
+                && GetWindowRect(hwnd, &mut window).is_ok()
+            {
+                let old_width = old_client.right - old_client.left;
+                let old_height = old_client.bottom - old_client.top
+                    - if was_frameless { 0 } else { PROGRESS_BAR_HEIGHT as i32 };
+                let new_width = new_client.right - new_client.left;
+                let new_height = new_client.bottom - new_client.top;
+                let desired_new_height = old_height
+                    + if enabled { 0 } else { PROGRESS_BAR_HEIGHT as i32 };
+                let width = (window.right - window.left + old_width - new_width).max(200);
+                let height = (window.bottom - window.top + desired_new_height - new_height).max(120);
+                let x = window.left + old_origin.x - new_origin.x;
+                let y = window.top + old_origin.y - new_origin.y;
+                let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER);
+            }
+        }
+    }
+    let title = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| state.title.clone()).unwrap_or_default()
+    });
+    unsafe { update_title(hwnd, &title); }
+    if preserve_client { unsafe { persist_state(hwnd); } }
+}
+
+unsafe fn apply_taskbar_visibility(hwnd: HWND, hidden: bool) {
+    let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if hidden {
+        style |= WS_EX_TOOLWINDOW.0;
+        style &= !WS_EX_APPWINDOW.0;
+    } else {
+        style &= !WS_EX_TOOLWINDOW.0;
+        style |= WS_EX_APPWINDOW.0;
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+unsafe fn toggle_frameless(hwnd: HWND) {
+    let enabled = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| !state.config.frameless).unwrap_or(false)
+    });
+    unsafe { set_frameless(hwnd, enabled, true); }
+}
+
+unsafe fn toggle_toc(hwnd: HWND) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.show_toc = !state.show_toc;
+            state.config.show_toc = state.show_toc;
+            let _ = state.config.save();
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, true); }
+}
+
+unsafe fn persist_state(hwnd: HWND) {
+    let mut rect = RECT::default();
+    let has_rect = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.config.book_path = state.path.clone();
+            state.config.scroll_y = state.scroll_y;
+            if state.offsets_dirty { rebuild_offsets(state); }
+            let index = state.offsets.partition_point(|offset| *offset <= state.scroll_y)
+                .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+            state.config.block_index = index;
+            state.config.block_offset = state.scroll_y - state.offsets.get(index).copied().unwrap_or(0.0);
+            state.config.show_toc = state.show_toc;
+            if has_rect {
+                state.config.window_x = rect.left;
+                state.config.window_y = rect.top;
+                state.config.window_width = (rect.right - rect.left).max(200);
+                state.config.window_height = (rect.bottom - rect.top).max(120);
+            }
+            state.stats.save();
+            let _ = state.config.save();
+        }
+    });
+}
+
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> Result<()> {
+    let module = unsafe { GetModuleHandleW(None)? };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: unsafe {
+            LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(102usize as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?
+        },
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "摸读 moread".encode_utf16().chain(std::iter::once(0)).collect();
+    let count = tip.len().min(data.szTip.len());
+    data.szTip[..count].copy_from_slice(&tip[..count]);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data).ok()?; }
+    Ok(())
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
+}
+
+unsafe fn restore_from_tray(hwnd: HWND) {
+    let frameless = STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.mouse_left_down = false;
+            state.mouse_right_down = false;
+            state.mouse_chord_triggered = false;
+            mark_reading_activity(state);
+            state.config.frameless
+        } else {
+            false
+        }
+    });
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if frameless { set_frameless(hwnd, true, false); }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn instant_hide(hwnd: HWND) {
+    unsafe { dismiss_annotation_tooltip(); }
+    let disable_transitions: i32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable_transitions as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&disable_transitions) as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}
+
+unsafe fn exit_application(hwnd: HWND) {
+    unsafe {
+        persist_state(hwnd);
+        let _ = KillTimer(Some(hwnd), 1);
+        remove_tray_icon(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return; };
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW, w!("显示摸读"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_EXIT, w!("退出"));
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        ).0 as usize;
+        let _ = DestroyMenu(menu);
+        match command {
+            CMD_TRAY_SHOW => restore_from_tray(hwnd),
+            CMD_TRAY_EXIT => exit_application(hwnd),
+            _ => {}
+        }
+    }
+}
+
+unsafe fn frameless_hit_test(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    let enabled = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(false)
+    });
+    if !enabled { return None; }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() { return Some(LRESULT(HTCLIENT as isize)); }
+    let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    let edge = 8;
+    let left = x < rect.left + edge;
+    let right = x >= rect.right - edge;
+    let top = y < rect.top + edge;
+    let bottom = y >= rect.bottom - edge;
+    let hit = match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ if y < rect.top + 30 => HTCAPTION,
+        _ => HTCLIENT,
+    };
+    Some(LRESULT(hit as isize))
+}
+
+unsafe fn update_title(hwnd: HWND, title: &str) {
+    let (frameless, annotation_mode) = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| (state.config.frameless, state.annotation_mode))
+            .unwrap_or((false, false))
+    });
+    let value = if frameless {
+        wide_null("")
+    } else {
+        wide_null(&format!("摸读 moread{}  |  {title}", if annotation_mode { " [批注模式]" } else { "" }))
+    };
+    unsafe { let _ = SetWindowTextW(hwnd, PCWSTR(value.as_ptr())); }
+}
+
+fn begin_load(hwnd: HWND, path: PathBuf) {
+    unsafe { update_title(hwnd, "正在载入…") };
+    let raw_hwnd = hwnd.0 as usize;
+    thread::spawn(move || {
+        let result = Box::new(load_book(&path));
+        let pointer = Box::into_raw(result) as isize;
+        let target = HWND(raw_hwnd as *mut _);
+        if unsafe { PostMessageW(Some(target), WM_BOOK_READY, WPARAM(0), LPARAM(pointer)) }.is_err() {
+            unsafe { drop(Box::from_raw(pointer as *mut std::result::Result<BookDocument, String>)); }
+        }
+    });
+}
+
+unsafe fn choose_book(hwnd: HWND) -> Option<PathBuf> {
+    let mut file = vec![0u16; 32768];
+    let filter: Vec<u16> = "EPUB / TXT\0*.epub;*.txt\0EPUB\0*.epub\0TXT\0*.txt\0\0".encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    let length = file.iter().position(|value| *value == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..length])))
+}
+
+unsafe fn create_main_menu() -> Result<(
+    windows::Win32::UI::WindowsAndMessaging::HMENU,
+    windows::Win32::UI::WindowsAndMessaging::HMENU,
+    windows::Win32::UI::WindowsAndMessaging::HMENU,
+)> {
+    let root = unsafe { CreateMenu()? };
+    let file = unsafe { CreatePopupMenu()? };
+    let toc = unsafe { CreatePopupMenu()? };
+    let bookmarks = unsafe { CreatePopupMenu()? };
+    let statistics = unsafe { CreatePopupMenu()? };
+    let settings = unsafe { CreatePopupMenu()? };
+    let help = unsafe { CreatePopupMenu()? };
+    unsafe {
+        AppendMenuW(file, MF_STRING, CMD_OPEN, w!("打开 EPUB/TXT…"))?;
+        AppendMenuW(file, MF_STRING, CMD_EXIT, w!("关闭窗口"))?;
+        AppendMenuW(root, MF_POPUP, file.0 as usize, w!("文件"))?;
+        AppendMenuW(toc, MF_STRING, CMD_TOGGLE_TOC, w!("折叠/展开侧边目录"))?;
+        AppendMenuW(toc, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(toc, MF_STRING | MF_GRAYED, 0, w!("尚未打开书籍"))?;
+        AppendMenuW(root, MF_STRING, CMD_SHOW_DIRECTORY, w!("目录"))?;
+        AppendMenuW(bookmarks, MF_STRING, CMD_ADD_BOOKMARK, w!("添加书签"))?;
+        AppendMenuW(bookmarks, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(bookmarks, MF_STRING | MF_GRAYED, 0, w!("本书暂无书签"))?;
+        AppendMenuW(root, MF_POPUP, bookmarks.0 as usize, w!("书签"))?;
+        AppendMenuW(statistics, MF_STRING, 300, w!("查看阅读统计"))?;
+        AppendMenuW(statistics, MF_STRING, CMD_REPORT, w!("查看阅读报告"))?;
+        AppendMenuW(root, MF_POPUP, statistics.0 as usize, w!("统计"))?;
+        AppendMenuW(settings, MF_STRING, 401, w!("文本设置…"))?;
+        AppendMenuW(settings, MF_STRING, 402, w!("基本设置…"))?;
+        AppendMenuW(settings, MF_STRING, 403, w!("按键设置…"))?;
+        AppendMenuW(root, MF_POPUP, settings.0 as usize, w!("设置"))?;
+        AppendMenuW(help, MF_STRING, 501, w!("使用帮助"))?;
+        AppendMenuW(help, MF_STRING, 502, w!("关于摸读"))?;
+        AppendMenuW(root, MF_POPUP, help.0 as usize, w!("帮助"))?;
+    }
+    Ok((root, toc, bookmarks))
+}
+
+fn book_key(state: &ReaderState) -> Option<String> {
+    state.path.as_ref().map(|path| path.to_string_lossy().into_owned())
+}
+
+fn mark_reading_activity(state: &mut ReaderState) {
+    if state.path.is_some() { state.last_reading_activity = Some(Instant::now()); }
+}
+
+fn bookmark_percent(state: &ReaderState, bookmark: &Bookmark) -> f32 {
+    if state.total_text_chars == 0 { return 0.0; }
+    let base = state.text_prefix_chars.get(bookmark.paragraph).copied().unwrap_or(0);
+    (base as f32 * 100.0 / state.total_text_chars as f32).clamp(0.0, 100.0)
+}
+
+unsafe fn rebuild_bookmark_menu(hwnd: HWND) {
+    STATE.with(|slot| {
+        let binding = slot.borrow();
+        let Some(state) = binding.as_ref() else { return; };
+        let Some(menu) = state.bookmark_menu else { return; };
+        let key = book_key(state);
+        unsafe {
+            while GetMenuItemCount(Some(menu)) > 0 { let _ = DeleteMenu(menu, 0, MF_BYPOSITION); }
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ADD_BOOKMARK, w!("添加书签"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let items: Vec<&Bookmark> = key.as_ref().map(|key| {
+                state.notes.bookmarks.iter().filter(|item| &item.book == key).collect()
+            }).unwrap_or_default();
+            if items.is_empty() {
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("本书暂无书签"));
+            } else {
+                for (index, item) in items.iter().take(CMD_BOOKMARK_LIMIT - CMD_BOOKMARK_BASE).enumerate() {
+                    let mut label = item.label.replace('&', "&&");
+                    if label.chars().count() > 42 { label = label.chars().take(41).collect::<String>() + "…"; }
+                    let label = wide_null(&format!("{}　{:.1}%", label, bookmark_percent(state, item)));
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_BOOKMARK_BASE + index, PCWSTR(label.as_ptr()));
+                }
+            }
+        }
+    });
+    unsafe { let _ = DrawMenuBar(hwnd); }
+}
+
+unsafe fn rebuild_navigation_toc(hwnd: HWND) {
+    STATE.with(|slot| {
+        let binding = slot.borrow();
+        let Some(state) = binding.as_ref() else { return; };
+        let Some(menu) = state.toc_menu else { return; };
+        unsafe {
+            while GetMenuItemCount(Some(menu)) > 0 {
+                let _ = DeleteMenu(menu, 0, MF_BYPOSITION);
+            }
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_TOC, w!("折叠/展开侧边目录"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            if state.chapters.is_empty() {
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("本书没有可用目录"));
+            } else {
+                let capacity = CMD_TOC_LIMIT - CMD_TOC_BASE;
+                for (index, chapter) in state.chapters.iter().take(capacity).enumerate() {
+                    let mut title = chapter.title.replace('&', "&&");
+                    if title.chars().count() > 72 {
+                        title = title.chars().take(71).collect::<String>() + "…";
+                    }
+                    let label = format!("{}{}", "　".repeat(chapter.depth.min(8)), title);
+                    let label = wide_null(&label);
+                    let _ = AppendMenuW(
+                        menu, MF_STRING, CMD_TOC_BASE + index, PCWSTR(label.as_ptr()),
+                    );
+                }
+                if state.chapters.len() > capacity {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+                    let _ = AppendMenuW(
+                        menu, MF_STRING | MF_GRAYED, 0, w!("其余章节请使用侧边目录"),
+                    );
+                }
+            }
+        }
+    });
+    unsafe { let _ = DrawMenuBar(hwnd); }
+}
+
+unsafe fn show_directory_popup(main: HWND) {
+    let existing = STATE.with(|slot| slot.borrow().as_ref().and_then(|state| state.toc_popup));
+    if let Some(existing) = existing {
+        unsafe { let _ = SetForegroundWindow(existing); }
+        return;
+    }
+    let mut owner = RECT::default();
+    unsafe { let _ = GetWindowRect(main, &mut owner); }
+    let screen_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let screen_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let screen_width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let screen_height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    let width = 360.min(screen_width.max(220));
+    let height = 440.min(screen_height.max(180));
+    let x = (owner.left + 45).clamp(screen_x, screen_x + screen_width - width);
+    let y = (owner.top + 30).clamp(screen_y, screen_y + screen_height - height);
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let created = unsafe { CreateWindowExW(
+        WS_EX_TOOLWINDOW, w!("MoreadDirectoryWindow"), w!("目录"),
+        WS_POPUP | WS_BORDER | WS_VISIBLE,
+        x, y, width, height, Some(main), None, Some(HINSTANCE(module.0)), None,
+    ) };
+    if let Ok(window) = created {
+        STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() { state.toc_popup = Some(window); });
+        unsafe { let _ = SetForegroundWindow(window); }
+        if let Ok(list) = unsafe { GetDlgItem(Some(window), 3100) } {
+            unsafe { let _ = SetFocus(Some(list)); }
+        }
+    }
+}
+
+unsafe fn scroll_directory_list(list: HWND, wparam: WPARAM) {
+    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+    if delta == 0 { return; }
+    let top = unsafe { SendMessageW(list, LB_GETTOPINDEX, None, None) }.0.max(0) as i32;
+    let count = unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0.max(0) as i32;
+    let mut rect = RECT::default(); unsafe { let _ = GetClientRect(list, &mut rect); }
+    let visible_rows = ((rect.bottom - rect.top).max(1) / 17).max(1);
+    let max_top = (count - visible_rows).max(0);
+    let notches = ((delta.unsigned_abs() as i32 + 119) / 120).max(1);
+    let direction = if delta > 0 { -1 } else { 1 };
+    let next = (top + direction * notches * 3).clamp(0, max_top);
+    unsafe { let _ = SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None); }
+}
+
+unsafe extern "system" fn directory_list_proc(
+    window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, subclass_id: usize, _data: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEWHEEL => {
+            unsafe { scroll_directory_list(window, wparam); }
+            LRESULT(0)
+        }
+        0x0082 => { // WM_NCDESTROY
+            unsafe { let _ = RemoveWindowSubclass(window, Some(directory_list_proc), subclass_id); }
+            unsafe { DefSubclassProc(window, message, wparam, lparam) }
+        }
+        _ => unsafe { DefSubclassProc(window, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn directory_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            let mut rect = RECT::default(); unsafe { let _ = GetClientRect(window, &mut rect); }
+            let list = unsafe { create_control(
+                window, w!("LISTBOX"), "",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
+                0, 0, (rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1), 3100,
+            ) };
+            if let Ok(list) = list {
+                let entries = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+                    let mut values = Vec::with_capacity(state.chapters.len() + 1);
+                    values.push("折叠/展开侧边目录".to_owned());
+                    values.extend(state.chapters.iter().map(|chapter| {
+                        format!("{}{}", "　".repeat(chapter.depth.min(8)), chapter.title)
+                    }));
+                    values
+                }).unwrap_or_default());
+                for entry in entries {
+                    let entry = wide_null(&entry);
+                    unsafe { let _ = SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(entry.as_ptr() as isize))); }
+                }
+                unsafe { let _ = ShowScrollBar(list, SB_VERT, false); }
+                unsafe { let _ = SetWindowSubclass(list, Some(directory_list_proc), 1, 0); }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if let Ok(list) = unsafe { GetDlgItem(Some(window), 3100) } {
+                unsafe { scroll_directory_list(list, wparam); }
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if let Ok(list) = unsafe { GetDlgItem(Some(window), 3100) } {
+                let width = (lparam.0 & 0xffff) as u16 as i32;
+                let height = ((lparam.0 >> 16) & 0xffff) as u16 as i32;
+                unsafe { let _ = SetWindowPos(list, None, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE); }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            let notification = (wparam.0 >> 16) & 0xffff;
+            if id == 3100 && notification == LBN_SELCHANGE as usize {
+                if let Ok(list) = unsafe { GetDlgItem(Some(window), 3100) } {
+                    let selected = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+                    if let Ok(main) = unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(window) } {
+                        if selected == 0 { unsafe { toggle_toc(main); } }
+                        else if selected > 0 { unsafe { jump_to_menu_chapter(main, selected as usize - 1); } }
+                    }
+                    unsafe { let _ = DestroyWindow(window); }
+                }
+            }
+            LRESULT(0)
+        }
+        0x0006 => {
+            if wparam.0 & 0xffff == 0 { unsafe { let _ = DestroyWindow(window); } }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
+                if state.toc_popup == Some(window) { state.toc_popup = None; }
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn decode_bitmap(
+    factory: &IWICImagingFactory, target: &ID2D1HwndRenderTarget, bytes: &[u8],
+) -> Result<ID2D1Bitmap> {
+    let stream = unsafe { factory.CreateStream()? };
+    unsafe { stream.InitializeFromMemory(bytes)?; }
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?
+    };
+    let frame = unsafe { decoder.GetFrame(0)? };
+    let converter = unsafe { factory.CreateFormatConverter()? };
+    unsafe {
+        converter.Initialize(
+            &frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+            None, 0.0, WICBitmapPaletteTypeCustom,
+        )?;
+        target.CreateBitmapFromWicBitmap(&converter, None)
+    }
+}
+
+unsafe fn ensure_target(state: &mut ReaderState, hwnd: HWND, width: u32, height: u32) -> Result<()> {
+    state.viewport_height = height as f32;
+    if let Some(target) = &state.target {
+        unsafe { target.Resize(&D2D_SIZE_U { width, height })? };
+        return Ok(());
+    }
+    for paragraph in &mut state.paragraphs { paragraph.bitmap = None; }
+    let target = unsafe {
+        state.d2d_factory.CreateHwndRenderTarget(
+            &D2D1_RENDER_TARGET_PROPERTIES::default(),
+            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U { width, height },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            },
+        )?
+    };
+    unsafe {
+        // Coordinates in moread are intentionally physical pixels. With a PerMonitorV2
+        // manifest, fixing the target at 96 DPI avoids any second bitmap scaling while
+        // DirectWrite still renders directly to the monitor's real pixel grid.
+        target.SetDpi(96.0, 96.0);
+        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        target.SetTextRenderingParams(&state.rendering_params);
+    }
+    let brush = unsafe {
+        target.CreateSolidColorBrush(
+            &color_f(state.config.text_color),
+            None,
+        )?
+    };
+    let toc_brush = unsafe {
+        let mut color = color_f(state.config.background_color);
+        color.r *= 0.94;
+        color.g *= 0.94;
+        color.b *= 0.94;
+        target.CreateSolidColorBrush(&color, None)?
+    };
+    let selection_brush = unsafe {
+        target.CreateSolidColorBrush(
+            &D2D1_COLOR_F { r: 0.30, g: 0.55, b: 0.95, a: 0.28 }, None,
+        )?
+    };
+    let annotation_brush = unsafe {
+        target.CreateSolidColorBrush(
+            &D2D1_COLOR_F { r: 0.18, g: 0.42, b: 0.82, a: 1.0 }, None,
+        )?
+    };
+    state.target = Some(target);
+    state.brush = Some(brush);
+    state.toc_brush = Some(toc_brush);
+    state.selection_brush = Some(selection_brush);
+    state.annotation_brush = Some(annotation_brush);
+    Ok(())
+}
+
+fn color_f(rgb: u32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (rgb & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+unsafe fn text_range_metrics(
+    layout: &IDWriteTextLayout, start: usize, length: usize, x: f32, y: f32,
+) -> Vec<DWRITE_HIT_TEST_METRICS> {
+    if length == 0 { return Vec::new(); }
+    let mut count = 0u32;
+    let _ = unsafe { layout.HitTestTextRange(start as u32, length as u32, x, y, None, &mut count) };
+    if count == 0 { return Vec::new(); }
+    let mut metrics = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+    if unsafe { layout.HitTestTextRange(start as u32, length as u32, x, y, Some(&mut metrics), &mut count) }.is_err() {
+        return Vec::new();
+    }
+    metrics.truncate(count as usize);
+    metrics
+}
+
+unsafe fn paint(hwnd: HWND) -> Result<()> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect)? };
+    let width = (rect.right - rect.left).max(1) as u32;
+    let height = (rect.bottom - rect.top).max(1) as u32;
+    STATE.with(|slot| -> Result<()> {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut().expect("reader state");
+        unsafe { ensure_target(state, hwnd, width, height)? };
+        let reading_height = (height as f32
+            - if state.config.frameless { 0.0 } else { PROGRESS_BAR_HEIGHT }).max(1.0);
+        state.viewport_height = reading_height;
+        let target = state.target.as_ref().unwrap().clone();
+        let brush = state.brush.as_ref().unwrap().clone();
+        let toc_brush = state.toc_brush.as_ref().unwrap().clone();
+        let selection_brush = state.selection_brush.as_ref().unwrap().clone();
+        let annotation_brush = state.annotation_brush.as_ref().unwrap().clone();
+        let wic_factory = state.wic_factory.clone();
+        let selection = if state.annotation_mode { state.selection } else { None };
+        let current_annotations: Vec<Annotation> = book_key(state).map(|key| {
+            state.notes.annotations.iter().filter(|item| item.book == key).cloned().collect()
+        }).unwrap_or_default();
+        let content_left = if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left };
+        let content_width = (width as f32 - content_left - state.config.margin_right).max(80.0);
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&color_f(state.config.background_color)));
+            target.PushAxisAlignedClip(
+                &D2D_RECT_F { left: 0.0, top: 0.0, right: width as f32, bottom: reading_height },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+        if state.show_toc {
+            unsafe {
+                target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: TOC_WIDTH, bottom: reading_height }, &toc_brush);
+            }
+            let visible_rows = (reading_height / TOC_ROW_HEIGHT).ceil() as usize + 1;
+            let end_row = (state.toc_scroll + visible_rows).min(state.chapters.len());
+            for index in state.toc_scroll..end_row {
+                let indent = state.chapters[index].depth as f32 * 14.0;
+                if state.toc_layouts[index].is_none() {
+                    let text: Vec<u16> = state.chapters[index].title.encode_utf16().collect();
+                    state.toc_layouts[index] = Some(unsafe {
+                        state.dwrite_factory.CreateTextLayout(
+                            &text, &state.toc_format, (TOC_WIDTH - 28.0 - indent).max(80.0), TOC_ROW_HEIGHT,
+                        )?
+                    });
+                }
+                unsafe {
+                    target.DrawTextLayout(
+                        Vector2 { X: 14.0 + indent, Y: ((index - state.toc_scroll) as f32) * TOC_ROW_HEIGHT + 5.0 },
+                        state.toc_layouts[index].as_ref().unwrap(), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+            }
+        }
+        if state.offsets_dirty {
+            rebuild_offsets(state);
+        }
+        let cache_top = -reading_height * 1.5;
+        let cache_bottom = reading_height * 2.5;
+        let logical_top = (state.scroll_y + cache_top - state.config.margin_top).max(0.0);
+        let logical_bottom = state.scroll_y + cache_bottom - state.config.margin_top;
+        let start = state.offsets.partition_point(|offset| *offset < logical_top).saturating_sub(1);
+        let end = state.offsets.partition_point(|offset| *offset <= logical_bottom).min(state.paragraphs.len());
+        let mut changed_height = false;
+        for index in start..end {
+            let y = state.config.margin_top + state.offsets[index] - state.scroll_y;
+            let paragraph = &mut state.paragraphs[index];
+            if y + paragraph.height >= cache_top && y <= cache_bottom {
+                if paragraph.blank && state.config.compress_blank_lines {
+                    changed_height |= paragraph.height != 0.0;
+                    paragraph.height = 0.0;
+                    continue;
+                }
+                if let Some(bytes) = paragraph.image.as_deref() {
+                    if paragraph.bitmap.is_none() {
+                        paragraph.bitmap = unsafe { decode_bitmap(&wic_factory, &target, bytes) }.ok();
+                    }
+                    if let Some(bitmap) = paragraph.bitmap.as_ref() {
+                        let size = unsafe { bitmap.GetSize() };
+                        let scale = (content_width / size.width.max(1.0)).min(1.0);
+                        let drawn_width = size.width * scale;
+                        let drawn_height = size.height * scale;
+                        let new_height = drawn_height + state.config.paragraph_gap;
+                        changed_height |= (paragraph.height - new_height).abs() > 0.1;
+                        paragraph.height = new_height;
+                        paragraph.width = content_width;
+                        if y + paragraph.height >= 0.0 && y <= reading_height {
+                            let left = content_left + (content_width - drawn_width).max(0.0) * 0.5;
+                            let destination = D2D_RECT_F {
+                                left, top: y, right: left + drawn_width, bottom: y + drawn_height,
+                            };
+                            unsafe {
+                                target.DrawBitmap(
+                                    bitmap, Some(&destination), 1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None,
+                                );
+                            }
+                        }
+                    } else {
+                        let new_height = state.config.paragraph_gap.max(1.0);
+                        changed_height |= (paragraph.height - new_height).abs() > 0.1;
+                        paragraph.height = new_height;
+                    }
+                } else {
+                    if paragraph.layout.is_none() || (paragraph.width - content_width).abs() > 0.5 {
+                    let layout = unsafe {
+                        state.dwrite_factory.CreateTextLayout(
+                            &paragraph.text,
+                            &state.text_format,
+                            content_width,
+                            4096.0,
+                        )?
+                    };
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    unsafe { layout.GetMetrics(&mut metrics)? };
+                    let new_height = metrics.height.max(state.config.font_size) + state.config.paragraph_gap;
+                    changed_height |= (paragraph.height - new_height).abs() > 0.1;
+                    paragraph.height = new_height;
+                    paragraph.width = content_width;
+                    paragraph.layout = Some(layout);
+                    }
+                    if y + paragraph.height >= 0.0 && y <= reading_height {
+                        let prefix = if state.config.first_line_indent && !probable_heading(&paragraph.source) { 2 } else { 0 };
+                        let line_height = (state.config.font_size * 1.28 + state.config.line_gap).max(state.config.font_size);
+                        let first_full_line = if y < 0.0 { (-y / line_height).ceil() } else { 0.0 };
+                        let full_top = y + first_full_line * line_height;
+                        let available_bottom = (reading_height - state.config.margin_bottom).max(0.0);
+                        let full_line_count = ((available_bottom - full_top) / line_height).floor().max(0.0);
+                        let text_bottom = y + (paragraph.height - state.config.paragraph_gap).max(line_height);
+                        let full_bottom = (full_top + full_line_count * line_height).min(text_bottom);
+                        if full_bottom <= full_top + 0.1 { continue; }
+                        unsafe { target.PushAxisAlignedClip(
+                            &D2D_RECT_F { left: content_left, top: full_top, right: content_left + content_width, bottom: full_bottom },
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        ); }
+                        if let Some(selection) = selection.filter(|selection| selection.paragraph == index && !selection.is_empty()) {
+                            let (start, end) = selection.range();
+                            for metric in unsafe { text_range_metrics(
+                                paragraph.layout.as_ref().unwrap(), start + prefix, end - start,
+                                content_left, y,
+                            ) } {
+                                unsafe { target.FillRectangle(&D2D_RECT_F {
+                                    left: metric.left, top: metric.top,
+                                    right: metric.left + metric.width, bottom: metric.top + metric.height,
+                                }, &selection_brush); }
+                            }
+                        }
+                        unsafe {
+                            target.DrawTextLayout(
+                                Vector2 { X: content_left, Y: y },
+                                paragraph.layout.as_ref().unwrap(),
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
+                        for annotation in current_annotations.iter().filter(|item| item.paragraph == index) {
+                            for metric in unsafe { text_range_metrics(
+                                paragraph.layout.as_ref().unwrap(), annotation.start + prefix,
+                                annotation.end.saturating_sub(annotation.start), content_left, y,
+                            ) } {
+                                let line_y = metric.top + metric.height - 1.0;
+                                unsafe { target.DrawLine(
+                                    Vector2 { X: metric.left, Y: line_y },
+                                    Vector2 { X: metric.left + metric.width, Y: line_y },
+                                    &annotation_brush, 1.0, None,
+                                ); }
+                            }
+                        }
+                        unsafe { target.PopAxisAlignedClip(); }
+                    }
+                }
+            }
+        }
+        if changed_height {
+            state.offsets_dirty = true;
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+        unsafe { target.PopAxisAlignedClip(); }
+        if !state.config.frameless && state.path.is_some() && state.total_text_chars > 0 {
+            let (read, total, percent) = reading_progress(state);
+            let label: Vec<u16> = format!("{read}/{total}　{percent:.1}%")
+                .encode_utf16().collect();
+            let progress_width = (width as f32 - 16.0).min(480.0).max(80.0);
+            let layout = unsafe {
+                state.dwrite_factory.CreateTextLayout(
+                    &label, &state.progress_format, progress_width, 22.0,
+                )?
+            };
+            unsafe {
+                target.DrawTextLayout(
+                    Vector2 {
+                        X: (width as f32 - progress_width - 8.0).max(4.0),
+                        Y: reading_height + 2.0,
+                    },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            state.target = None;
+            state.brush = None;
+            state.toc_brush = None;
+            state.selection_brush = None;
+            state.annotation_brush = None;
+        }
+        Ok(())
+    })
+}
+
+unsafe fn resize(hwnd: HWND) {
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+        STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                let _ = unsafe { ensure_target(state, hwnd, width, height) };
+            }
+        });
+    }
+}
+
+unsafe fn scroll(hwnd: HWND, delta: i16) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.offsets_dirty { rebuild_offsets(state); }
+            let total = state.offsets.last().copied().unwrap_or(0.0)
+                + state.config.margin_top + state.config.margin_bottom;
+            let max_scroll = (total - state.viewport_height).max(0.0);
+            let desired = (state.scroll_y - delta as f32 * state.config.wheel_scale).clamp(0.0, max_scroll);
+            state.scroll_y = snap_text_scroll(state, desired).clamp(0.0, max_scroll);
+            mark_reading_activity(state);
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn snap_text_scroll(state: &ReaderState, desired: f32) -> f32 {
+    if state.paragraphs.is_empty() || state.offsets.is_empty() { return desired; }
+    let paragraph = state.offsets.partition_point(|offset| *offset <= desired)
+        .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+    let item = &state.paragraphs[paragraph];
+    if item.image.is_some() || item.blank { return desired; }
+    let line_height = (state.config.font_size * 1.28 + state.config.line_gap).max(state.config.font_size);
+    let base = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+    base + ((desired - base).max(0.0) / line_height).round() * line_height
+}
+
+unsafe fn wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+    let mut point = POINT {
+        x: (lparam.0 & 0xffff) as u16 as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32,
+    };
+    unsafe { let _ = ScreenToClient(hwnd, &mut point); }
+    let mut handled_toc = false;
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut()
+            && state.show_toc && point.x < TOC_WIDTH as i32
+            && point.y >= 0 && point.y < state.viewport_height as i32
+        {
+            let step = 3usize;
+            if delta > 0 { state.toc_scroll = state.toc_scroll.saturating_sub(step); }
+            else { state.toc_scroll = (state.toc_scroll + step).min(state.chapters.len().saturating_sub(1)); }
+            mark_reading_activity(state);
+            handled_toc = true;
+        }
+    });
+    if handled_toc { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
+    else { unsafe { scroll(hwnd, delta); } }
+}
+
+unsafe fn click(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut()
+            && state.show_toc && x >= 0 && x < TOC_WIDTH as i32
+            && y >= 0 && y < state.viewport_height as i32
+        {
+            let index = state.toc_scroll + (y as f32 / TOC_ROW_HEIGHT) as usize;
+            if let Some(paragraph) = state.chapters.get(index).map(|chapter| chapter.paragraph) {
+                if state.offsets_dirty { rebuild_offsets(state); }
+                state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+                mark_reading_activity(state);
+            }
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn display_prefix(state: &ReaderState, paragraph: usize) -> usize {
+    state.paragraphs.get(paragraph).map(|item| {
+        if state.config.first_line_indent && !probable_heading(&item.source) { 2 } else { 0 }
+    }).unwrap_or(0)
+}
+
+unsafe fn text_hit_at(state: &mut ReaderState, x: i32, y: i32) -> Option<(usize, usize)> {
+    if state.path.is_none() || y < 0 || y as f32 >= state.viewport_height { return None; }
+    let content_left = if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left };
+    if (x as f32) < content_left { return None; }
+    if state.offsets_dirty { rebuild_offsets(state); }
+    let logical = state.scroll_y + y as f32 - state.config.margin_top;
+    if logical < 0.0 { return None; }
+    let paragraph = state.offsets.partition_point(|offset| *offset <= logical)
+        .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+    let item = state.paragraphs.get(paragraph)?;
+    if item.image.is_some() { return None; }
+    let layout = item.layout.as_ref()?;
+    let screen_y = state.config.margin_top + state.offsets[paragraph] - state.scroll_y;
+    let mut trailing = BOOL(0);
+    let mut inside = BOOL(0);
+    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        layout.HitTestPoint(
+            x as f32 - content_left, y as f32 - screen_y,
+            &mut trailing, &mut inside, &mut metrics,
+        ).ok()?;
+    }
+    if !inside.as_bool() { return None; }
+    let display = metrics.textPosition as usize
+        + if trailing.as_bool() { metrics.length as usize } else { 0 };
+    let prefix = display_prefix(state, paragraph);
+    let source_len = item.source.encode_utf16().count();
+    Some((paragraph, display.saturating_sub(prefix).min(source_len)))
+}
+
+fn selected_text(state: &ReaderState, selection: TextSelection) -> String {
+    let Some(item) = state.paragraphs.get(selection.paragraph) else { return String::new(); };
+    let utf16: Vec<u16> = item.source.encode_utf16().collect();
+    let (start, end) = selection.range();
+    String::from_utf16_lossy(&utf16[start.min(utf16.len())..end.min(utf16.len())])
+}
+
+fn short_label(value: &str) -> String {
+    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() { return "未命名书签".into(); }
+    if clean.chars().count() > 32 { clean.chars().take(31).collect::<String>() + "…" } else { clean }
+}
+
+unsafe fn add_bookmark(hwnd: HWND, selection: Option<TextSelection>) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        let Some(book) = book_key(state) else { return; };
+        if state.offsets_dirty { rebuild_offsets(state); }
+        let (paragraph, offset, label) = if let Some(selection) = selection.filter(|value| !value.is_empty()) {
+            let (start, _) = selection.range();
+            (selection.paragraph, start, short_label(&selected_text(state, selection)))
+        } else {
+            let logical = (state.scroll_y - state.config.margin_top).max(0.0);
+            let paragraph = state.offsets.partition_point(|value| *value <= logical)
+                .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+            let label = state.paragraphs.get(paragraph).map(|item| short_label(&item.source))
+                .unwrap_or_else(|| "当前位置".into());
+            (paragraph, 0, label)
+        };
+        state.notes.bookmarks.push(Bookmark {
+            book,
+            book_title: state.title.clone(),
+            created_at_epoch: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_secs()).unwrap_or(0),
+            paragraph,
+            offset,
+            label,
+        });
+        state.notes.save();
+        state.selection = None;
+    });
+    unsafe { rebuild_bookmark_menu(hwnd); let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+unsafe fn jump_to_bookmark(hwnd: HWND, menu_index: usize) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        let Some(key) = book_key(state) else { return; };
+        let paragraph = state.notes.bookmarks.iter().filter(|item| item.book == key)
+            .nth(menu_index).map(|item| item.paragraph);
+        if let Some(paragraph) = paragraph {
+            if state.offsets_dirty { rebuild_offsets(state); }
+            state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+            mark_reading_activity(state);
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+unsafe fn delete_bookmark(hwnd: HWND, menu_index: usize) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        let Some(key) = book_key(state) else { return; };
+        let index = state.notes.bookmarks.iter().enumerate()
+            .filter(|(_, item)| item.book == key).nth(menu_index).map(|(index, _)| index);
+        if let Some(index) = index {
+            state.notes.bookmarks.remove(index);
+            state.notes.save();
+        }
+    });
+    unsafe { rebuild_bookmark_menu(hwnd); }
+}
+
+unsafe fn generate_reading_report(hwnd: HWND) {
+    let result = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return Err("阅读器尚未初始化".to_owned()); };
+        report::generate(&mut state.stats, &state.notes)
+    });
+    match result {
+        Ok(path) => {
+            if std::process::Command::new("explorer.exe").arg(&path).spawn().is_err() {
+                let message = wide_null(&format!("报告已生成：\n{}", path.display()));
+                unsafe { MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), w!("阅读报告"), MB_OK); }
+            }
+        }
+        Err(error) => {
+            let message = wide_null(&error);
+            unsafe { MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), w!("无法生成阅读报告"), MB_OK | MB_ICONERROR); }
+        }
+    }
+}
+
+unsafe fn dismiss_annotation_tooltip() {
+    STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
+        state.hover_annotation = None;
+        if let Some(tooltip) = state.tooltip.take() { unsafe { let _ = DestroyWindow(tooltip); } }
+    });
+}
+
+unsafe fn update_annotation_tooltip(hwnd: HWND, annotation_index: Option<usize>) {
+    let (old, note) = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return (None, None); };
+        if state.hover_annotation == annotation_index { return (None, None); }
+        state.hover_annotation = annotation_index;
+        let old = state.tooltip.take();
+        let note = annotation_index.and_then(|index| state.notes.annotations.get(index).map(|item| item.note.clone()));
+        (old, note)
+    });
+    if let Some(old) = old { unsafe { let _ = DestroyWindow(old); } }
+    let Some(note) = note else { return; };
+    let mut point = POINT::default(); unsafe { let _ = GetCursorPos(&mut point); }
+    let text = wide_null(&note);
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let created = unsafe { CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        w!("STATIC"), PCWSTR(text.as_ptr()), WS_POPUP | WS_BORDER,
+        point.x + 14, point.y + 18, 340, 76, Some(hwnd), None, Some(HINSTANCE(module.0)), None,
+    ) };
+    if let Ok(tooltip) = created {
+        unsafe { let _ = ShowWindow(tooltip, SW_SHOWNOACTIVATE); }
+        STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() { state.tooltip = Some(tooltip); });
+    }
+}
+
+fn annotation_at(state: &mut ReaderState, x: i32, y: i32) -> Option<usize> {
+    let (paragraph, offset) = unsafe { text_hit_at(state, x, y) }?;
+    let key = book_key(state)?;
+    state.notes.annotations.iter().position(|item| {
+        item.book == key && item.paragraph == paragraph && offset >= item.start && offset < item.end
+    })
+}
+
+unsafe fn commit_annotation(selection: TextSelection, note: String) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        let Some(book) = book_key(state) else { return; };
+        let (start, end) = selection.range();
+        if start == end || note.trim().is_empty() { return; }
+        let text = selected_text(state, selection);
+        state.notes.annotations.push(Annotation {
+            book,
+            book_title: state.title.clone(),
+            created_at_epoch: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_secs()).unwrap_or(0),
+            paragraph: selection.paragraph,
+            start,
+            end,
+            text,
+            note: note.trim().to_owned(),
+        });
+        state.notes.save();
+        state.selection = None;
+    });
+}
+
+unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
+    if ANNOTATION_CONTEXT.with(|slot| slot.borrow().is_some()) { return; }
+    ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = Some(AnnotationDialogContext { main, selection }));
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    unsafe { let _ = GetClientRect(main, &mut client); let _ = ClientToScreen(main, &mut origin); }
+    let content_left = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+        if state.show_toc { TOC_WIDTH as i32 } else { 0 }
+    }).unwrap_or(0));
+    let content_width = (client.right - client.left - content_left).max(1);
+    let content_height = (client.bottom - client.top).max(1);
+    let dialog_width = content_width.min(410);
+    let dialog_height = content_height.min(225);
+    let dialog_x = origin.x + content_left + (content_width - dialog_width) / 2;
+    let dialog_y = origin.y + (content_height - dialog_height) / 2;
+    unsafe { let _ = SendMessageW(main, 0x000A, Some(WPARAM(0)), Some(LPARAM(0))); }
+    if unsafe { CreateWindowExW(
+        WINDOW_EX_STYLE::default(), w!("MoreadAnnotationWindow"), w!("添加批注"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        dialog_x, dialog_y, dialog_width, dialog_height, Some(main), None, Some(HINSTANCE(module.0)), None,
+    ) }.is_err() {
+        unsafe { let _ = SendMessageW(main, 0x000A, Some(WPARAM(1)), Some(LPARAM(0))); }
+        ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+unsafe extern "system" fn annotation_dialog_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            let selection = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.selection));
+            let preview = selection.map(|selection| STATE.with(|slot| {
+                slot.borrow().as_ref().map(|state| selected_text(state, selection)).unwrap_or_default()
+            })).unwrap_or_default();
+            let mut client = RECT::default();
+            unsafe { let _ = GetClientRect(window, &mut client); }
+            let width = (client.right - client.left).max(120);
+            let height = (client.bottom - client.top).max(90);
+            let button_y = (height - 42).max(48);
+            let preview_height = if height >= 150 { 44 } else { 26 };
+            let note_label_y = 32 + preview_height;
+            let note_edit_y = note_label_y + 20;
+            let edit_height = (button_y - note_edit_y - 6).max(22);
+            unsafe {
+                let _ = create_control(window, w!("STATIC"), "选中的原文", WS_CHILD | WS_VISIBLE, 12, 7, (width - 24).max(80), 20, 0);
+                let _ = create_control(
+                    window, w!("EDIT"), &preview, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+                        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+                    12, 27, (width - 24).max(80), preview_height, 2100,
+                );
+                let _ = create_control(window, w!("STATIC"), "批注内容", WS_CHILD | WS_VISIBLE, 12, note_label_y, (width - 24).max(80), 20, 0);
+                let _ = create_control(
+                    window, w!("EDIT"), "", WS_CHILD | WS_VISIBLE | WS_BORDER |
+                        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN) as u32),
+                    12, note_edit_y, (width - 24).max(80), edit_height, 2101,
+                );
+                let _ = create_control(window, w!("BUTTON"), "确定", WS_CHILD | WS_VISIBLE, (width - 176).max(4), button_y, 78, 28, 1);
+                let _ = create_control(window, w!("BUTTON"), "取消", WS_CHILD | WS_VISIBLE, (width - 90).max(84), button_y, 78, 28, 2);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wparam.0 & 0xffff {
+                1 => {
+                    let note = unsafe { control_text(window, 2101) };
+                    let selection = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.selection));
+                    if let Some(selection) = selection { unsafe { commit_annotation(selection, note); } }
+                    unsafe { let _ = DestroyWindow(window); }
+                }
+                2 => unsafe { let _ = DestroyWindow(window); },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => { unsafe { let _ = DestroyWindow(window); } LRESULT(0) }
+        WM_DESTROY => {
+            let main = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.main));
+            ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+            if let Some(main) = main { unsafe {
+                let _ = SendMessageW(main, 0x000A, Some(WPARAM(1)), Some(LPARAM(0))); let _ = SetForegroundWindow(main);
+                let _ = InvalidateRect(Some(main), None, false);
+            } }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn show_text_context_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe { dismiss_annotation_tooltip(); }
+    let (mode, selection, annotation) = STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return (false, None, None); };
+        (state.annotation_mode, state.selection.filter(|item| !item.is_empty()), annotation_at(state, x, y))
+    });
+    if !mode || (selection.is_none() && annotation.is_none()) { return; }
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return; };
+    unsafe {
+        if selection.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("批注…"));
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("书签"));
+        }
+        if annotation.is_some() {
+            if selection.is_some() { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!("")); }
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("删除批注"));
+        }
+        let mut point = POINT { x, y }; let _ = ClientToScreen(hwnd, &mut point);
+        let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            point.x, point.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        match command {
+            1 => if let Some(selection) = selection { open_annotation_dialog(hwnd, selection); },
+            2 => add_bookmark(hwnd, selection),
+            3 => if let Some(index) = annotation {
+                STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
+                    if index < state.notes.annotations.len() { state.notes.annotations.remove(index); state.notes.save(); }
+                    state.hover_annotation = None;
+                    if let Some(tooltip) = state.tooltip.take() { let _ = DestroyWindow(tooltip); }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            },
+            _ => {}
+        }
+    }
+}
+
+unsafe fn jump_to_menu_chapter(hwnd: HWND, chapter_index: usize) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut()
+            && let Some(paragraph) = state.chapters.get(chapter_index).map(|chapter| chapter.paragraph)
+        {
+            if state.offsets_dirty { rebuild_offsets(state); }
+            state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+            mark_reading_activity(state);
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+unsafe fn create_control(
+    parent: HWND, class: PCWSTR, text_value: &str, style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    x: i32, y: i32, width: i32, height: i32, id: isize,
+) -> Result<HWND> {
+    let text_value = wide_null(text_value);
+    let module = unsafe { GetModuleHandleW(None)? };
+    unsafe {
+        let control = CreateWindowExW(
+            WINDOW_EX_STYLE::default(), class, PCWSTR(text_value.as_ptr()), style,
+            x, y, width, height, Some(parent),
+            if id == 0 { None } else { Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut core::ffi::c_void)) },
+            Some(HINSTANCE(module.0)), None,
+        )?;
+        let font = ui_font();
+        if font != 0 {
+            let _ = SendMessageW(control, WM_SETFONT, Some(WPARAM(font)), Some(LPARAM(1)));
+        }
+        Ok(control)
+    }
+}
+
+fn ui_font() -> usize {
+    static FONT: OnceLock<usize> = OnceLock::new();
+    *FONT.get_or_init(|| unsafe {
+        let font = CreateFontW(
+            -14, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32, w!("宋体"),
+        );
+        font.0 as usize
+    })
+}
+
+unsafe fn edit(parent: HWND, label: &str, value: &str, y: i32, id: isize) -> Result<()> {
+    unsafe {
+        create_control(parent, w!("STATIC"), label, WS_CHILD | WS_VISIBLE, 24, y + 3, 180, 24, 0)?;
+        create_control(parent, w!("EDIT"), value, WS_CHILD | WS_VISIBLE | WS_BORDER | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32), 215, y, 245, 27, id)?;
+    }
+    Ok(())
+}
+
+unsafe fn populate_settings(window: HWND, kind: usize) -> Result<()> {
+    let config = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.config.clone()).unwrap_or_default());
+    match kind {
+        401 => unsafe {
+            edit(window, "正文字体", &config.font_face, 24, 1001)?;
+            edit(window, "字号（像素）", &format!("{:.1}", config.font_size), 60, 1002)?;
+            create_control(window, w!("STATIC"), "文字颜色", WS_CHILD | WS_VISIBLE, 24, 99, 180, 24, 0)?;
+            create_control(window, w!("EDIT"), &format!("#{:06X}", config.text_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 96, 150, 27, 1003)?;
+            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 375, 95, 85, 29, 1021)?;
+            create_control(window, w!("STATIC"), "背景颜色", WS_CHILD | WS_VISIBLE, 24, 135, 180, 24, 0)?;
+            create_control(window, w!("EDIT"), &format!("#{:06X}", config.background_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 132, 150, 27, 1004)?;
+            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 375, 131, 85, 29, 1022)?;
+            edit(window, "行距（像素，可为负数）", &format!("{:.1}", config.line_gap), 168, 1005)?;
+            edit(window, "段距（像素）", &format!("{:.1}", config.paragraph_gap), 204, 1006)?;
+            edit(window, "左边距（像素）", &format!("{:.1}", config.margin_left), 240, 1007)?;
+            edit(window, "上边距（像素）", &format!("{:.1}", config.margin_top), 276, 1008)?;
+            edit(window, "右边距（像素）", &format!("{:.1}", config.margin_right), 312, 1009)?;
+            edit(window, "下边距（像素）", &format!("{:.1}", config.margin_bottom), 348, 1010)?;
+            create_control(window, w!("BUTTON"), "首行缩进", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 215, 386, 95, 25, 1011)?;
+            if config.first_line_indent { let _ = CheckDlgButton(window, 1011, BST_CHECKED); }
+            create_control(window, w!("BUTTON"), "Word wrap", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 310, 386, 95, 25, 1012)?;
+            if config.word_wrap { let _ = CheckDlgButton(window, 1012, BST_CHECKED); }
+            create_control(window, w!("BUTTON"), "压缩空行", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 400, 386, 88, 25, 1013)?;
+            if config.compress_blank_lines { let _ = CheckDlgButton(window, 1013, BST_CHECKED); }
+        },
+        402 => unsafe {
+            edit(window, "滚轮速度（0.05–4.0）", &format!("{:.2}", config.wheel_scale), 34, 1101)?;
+            create_control(window, w!("BUTTON"), "ESC 键隐藏窗口", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 50, 85, 240, 28, 1102)?;
+            if config.escape_hides { let _ = CheckDlgButton(window, 1102, BST_CHECKED); }
+            create_control(window, w!("BUTTON"), "鼠标左右键同时按住隐藏窗口", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 50, 120, 300, 28, 1103)?;
+            if config.both_buttons_hide { let _ = CheckDlgButton(window, 1103, BST_CHECKED); }
+            create_control(window, w!("BUTTON"), "隐藏任务栏图标（保留托盘图标）", WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32), 50, 155, 300, 28, 1104)?;
+            if config.hide_taskbar_icon { let _ = CheckDlgButton(window, 1104, BST_CHECKED); }
+            create_control(window, w!("STATIC"), "隐藏后可单击 Windows 托盘中的“摸读 moread”图标恢复。", WS_CHILD | WS_VISIBLE, 50, 192, 410, 42, 0)?;
+        },
+        _ => unsafe {
+            let keys = "F10　显示/隐藏目录\r\nF12　显示/隐藏边框与导航\r\nESC　隐藏窗口\r\nCtrl + O　打开书籍\r\nCtrl + + / -　放大/缩小字体\r\n方向键　滚动正文\r\nCtrl + ← / →　上一章/下一章";
+            create_control(window, w!("STATIC"), keys, WS_CHILD | WS_VISIBLE, 32, 28, 400, 260, 0)?;
+        },
+    }
+    unsafe {
+        let button_y = if kind == 401 { 435 } else if kind == 402 { 245 } else { 215 };
+        create_control(window, w!("BUTTON"), "确定", WS_CHILD | WS_VISIBLE, 280, button_y, 82, 30, 1)?;
+        create_control(window, w!("BUTTON"), "取消", WS_CHILD | WS_VISIBLE, 378, button_y, 82, 30, 2)?;
+    }
+    Ok(())
+}
+
+unsafe fn control_text(window: HWND, id: i32) -> String {
+    let Ok(control) = (unsafe { GetDlgItem(Some(window), id) }) else { return String::new(); };
+    let length = unsafe { GetWindowTextLengthW(control) };
+    let mut value = vec![0u16; length.max(0) as usize + 1];
+    unsafe { GetWindowTextW(control, &mut value); }
+    String::from_utf16_lossy(&value[..length.max(0) as usize])
+}
+
+fn parse_color(value: &str, fallback: u32) -> u32 {
+    u32::from_str_radix(value.trim().trim_start_matches('#'), 16)
+        .ok().filter(|value| *value <= 0x00ff_ffff).unwrap_or(fallback)
+}
+
+unsafe fn commit_settings(window: HWND, kind: usize) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        if kind == 401 {
+            let face = unsafe { control_text(window, 1001) };
+            if !face.trim().is_empty() { state.config.font_face = face; }
+            state.config.font_size = unsafe { control_text(window, 1002) }.parse().unwrap_or(state.config.font_size);
+            state.config.text_color = parse_color(&unsafe { control_text(window, 1003) }, state.config.text_color);
+            state.config.background_color = parse_color(&unsafe { control_text(window, 1004) }, state.config.background_color);
+            state.config.line_gap = unsafe { control_text(window, 1005) }.parse().unwrap_or(state.config.line_gap);
+            state.config.paragraph_gap = unsafe { control_text(window, 1006) }.parse().unwrap_or(state.config.paragraph_gap);
+            state.config.margin_left = unsafe { control_text(window, 1007) }.parse().unwrap_or(state.config.margin_left);
+            state.config.margin_top = unsafe { control_text(window, 1008) }.parse().unwrap_or(state.config.margin_top);
+            state.config.margin_right = unsafe { control_text(window, 1009) }.parse().unwrap_or(state.config.margin_right);
+            state.config.margin_bottom = unsafe { control_text(window, 1010) }.parse().unwrap_or(state.config.margin_bottom);
+            state.config.first_line_indent = unsafe { IsDlgButtonChecked(window, 1011) } == BST_CHECKED.0;
+            state.config.word_wrap = unsafe { IsDlgButtonChecked(window, 1012) } == BST_CHECKED.0;
+            state.config.compress_blank_lines = unsafe { IsDlgButtonChecked(window, 1013) } == BST_CHECKED.0;
+            state.config.font_size = state.config.font_size.clamp(9.0, 72.0);
+            state.config.line_gap = state.config.line_gap.clamp(-8.0, 40.0);
+            state.config.paragraph_gap = state.config.paragraph_gap.clamp(0.0, 80.0);
+            state.config.margin_left = state.config.margin_left.clamp(0.0, 500.0);
+            state.config.margin_top = state.config.margin_top.clamp(0.0, 500.0);
+            state.config.margin_right = state.config.margin_right.clamp(0.0, 500.0);
+            state.config.margin_bottom = state.config.margin_bottom.clamp(0.0, 500.0);
+            let _ = unsafe { apply_display_config(state) };
+        } else if kind == 402 {
+            state.config.wheel_scale = unsafe { control_text(window, 1101) }.parse().unwrap_or(state.config.wheel_scale).clamp(0.05, 4.0);
+            state.config.escape_hides = unsafe { IsDlgButtonChecked(window, 1102) } == BST_CHECKED.0;
+            state.config.both_buttons_hide = unsafe { IsDlgButtonChecked(window, 1103) } == BST_CHECKED.0;
+            state.config.hide_taskbar_icon = unsafe { IsDlgButtonChecked(window, 1104) } == BST_CHECKED.0;
+        }
+        let _ = state.config.save();
+    });
+}
+
+fn colorref(rgb: u32) -> COLORREF {
+    COLORREF((rgb & 0xff0000) >> 16 | (rgb & 0x00ff00) | (rgb & 0x0000ff) << 16)
+}
+
+fn rgb_from_colorref(value: COLORREF) -> u32 {
+    (value.0 & 0xff) << 16 | (value.0 & 0xff00) | (value.0 >> 16 & 0xff)
+}
+
+unsafe fn update_color_preview(settings: HWND, edit_id: i32, rgb: u32) {
+    SETTINGS_CONTEXT.with(|slot| {
+        if let Some(context) = slot.borrow_mut().as_mut() {
+            if edit_id == 1003 { context.preview_text_color = rgb; }
+            else { context.preview_bg_color = rgb; }
+        }
+    });
+    if let Ok(edit) = unsafe { GetDlgItem(Some(settings), edit_id) } {
+        let value = wide_null(&format!("#{rgb:06X}"));
+        unsafe {
+            let _ = SetWindowTextW(edit, PCWSTR(value.as_ptr()));
+            let _ = InvalidateRect(Some(edit), None, true);
+        }
+    }
+}
+
+unsafe fn finish_picker(overlay: HWND, cancelled: bool) {
+    let context = PICKER_CONTEXT.with(|slot| slot.borrow_mut().take());
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = ShowWindow(overlay, SW_HIDE);
+        let _ = DwmFlush();
+    }
+    let color = if cancelled {
+        None
+    } else {
+        thread::sleep(Duration::from_millis(20));
+        let mut point = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut point); }
+        let dc = unsafe { GetDC(None) };
+        let value = unsafe { GetPixel(dc, point.x, point.y) };
+        unsafe { ReleaseDC(None, dc); }
+        (value.0 != 0xffff_ffff).then(|| rgb_from_colorref(value))
+    };
+    unsafe { let _ = DestroyWindow(overlay); }
+    if let (Some(context), Some(color)) = (context, color) {
+        unsafe { update_color_preview(context.settings, context.edit_id, color); }
+        unsafe { let _ = SetForegroundWindow(context.settings); }
+    }
+}
+
+unsafe extern "system" fn picker_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_SETCURSOR => {
+            PICKER_CONTEXT.with(|slot| {
+                if let Some(context) = slot.borrow().as_ref() { unsafe { SetCursor(Some(context.cursor)); } }
+            });
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            unsafe { finish_picker(window, false); }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            unsafe { finish_picker(window, true); }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn open_picker(settings: HWND, edit_id: i32) {
+    if PICKER_CONTEXT.with(|slot| slot.borrow().is_some()) { return; }
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let instance = HINSTANCE(module.0);
+    let cursor = unsafe {
+        LoadCursorW(Some(instance), PCWSTR(101usize as *const u16))
+            .or_else(|_| LoadCursorW(None, IDC_CROSS))
+    };
+    let Ok(cursor) = cursor else { return; };
+    PICKER_CONTEXT.with(|slot| *slot.borrow_mut() = Some(PickerContext { settings, edit_id, cursor }));
+    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    let overlay = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            w!("MoreadPickerWindow"), w!(""), WS_POPUP,
+            x, y, width, height, None, None, Some(instance), None,
+        )
+    };
+    let Ok(overlay) = overlay else {
+        PICKER_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+        return;
+    };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), 1, LWA_ALPHA);
+        let _ = ShowWindow(overlay, SW_SHOW);
+        SetCapture(overlay);
+        SetCursor(Some(cursor));
+    }
+}
+
+unsafe extern "system" fn settings_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            let kind = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref().map(|value| value.kind).unwrap_or(401));
+            let _ = unsafe { populate_settings(window, kind) };
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let command = wparam.0 & 0xffff;
+            if command == 1021 || command == 1022 {
+                unsafe { open_picker(window, if command == 1021 { 1003 } else { 1004 }); }
+            } else if command == 1003 || command == 1004 {
+                let current = SETTINGS_CONTEXT.with(|slot| {
+                    slot.borrow().as_ref().map(|context| if command == 1003 { context.preview_text_color } else { context.preview_bg_color }).unwrap_or_default()
+                });
+                let value = parse_color(&unsafe { control_text(window, command as i32) }, current);
+                SETTINGS_CONTEXT.with(|slot| if let Some(context) = slot.borrow_mut().as_mut() {
+                    if command == 1003 { context.preview_text_color = value; } else { context.preview_bg_color = value; }
+                });
+                if let Ok(edit) = unsafe { GetDlgItem(Some(window), command as i32) } {
+                    unsafe { let _ = InvalidateRect(Some(edit), None, true); }
+                }
+            } else if command == 1 {
+                let kind = if unsafe { GetDlgItem(Some(window), 1001) }.is_ok() {
+                    401
+                } else if unsafe { GetDlgItem(Some(window), 1101) }.is_ok() {
+                    402
+                } else {
+                    403
+                };
+                unsafe { commit_settings(window, kind); }
+                let main = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref().map(|value| value.main));
+                if let Some(main) = main {
+                    if kind == 402 {
+                        let hidden = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.config.hide_taskbar_icon).unwrap_or(false));
+                        unsafe { apply_taskbar_visibility(main, hidden); }
+                    }
+                    unsafe { let _ = InvalidateRect(Some(main), None, true); }
+                }
+                unsafe { let _ = DestroyWindow(window); }
+            } else if command == 2 {
+                unsafe { let _ = DestroyWindow(window); }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let control = HWND(lparam.0 as *mut core::ffi::c_void);
+            let id = unsafe { GetDlgCtrlID(control) };
+            if id == 1003 || id == 1004 {
+                let rgb = SETTINGS_CONTEXT.with(|slot| {
+                    slot.borrow().as_ref().map(|context| if id == 1003 { context.preview_text_color } else { context.preview_bg_color }).unwrap_or(0xffffff)
+                });
+                let dc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+                let color = colorref(rgb);
+                let luminance = ((rgb >> 16 & 0xff) * 299 + (rgb >> 8 & 0xff) * 587 + (rgb & 0xff) * 114) / 1000;
+                unsafe {
+                    SetBkColor(dc, color);
+                    SetTextColor(dc, if luminance > 140 { COLORREF(0) } else { COLORREF(0x00ff_ffff) });
+                    SetDCBrushColor(dc, color);
+                    let brush = GetStockObject(DC_BRUSH);
+                    return LRESULT(brush.0 as isize);
+                }
+            }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            unsafe { let _ = DestroyWindow(window); }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            SETTINGS_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn open_settings(main: HWND, kind: usize) {
+    let existing = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref().map(|value| value.window));
+    if let Some(window) = existing {
+        unsafe { let _ = SetForegroundWindow(window); }
+        return;
+    }
+    let (preview_text_color, preview_bg_color) = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| (state.config.text_color, state.config.background_color)).unwrap_or((0x2b2926, 0xf7f2e8))
+    });
+    SETTINGS_CONTEXT.with(|slot| *slot.borrow_mut() = Some(SettingsContext {
+        main, window: HWND::default(), kind, preview_text_color, preview_bg_color,
+    }));
+    let title = match kind { 401 => "文本设置", 402 => "基本设置", _ => "按键设置" };
+    let title = wide_null(title);
+    let module = match unsafe { GetModuleHandleW(None) } { Ok(value) => value, Err(_) => return };
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("MoreadSettingsWindow"), PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            CW_USEDEFAULT, CW_USEDEFAULT, 510, if kind == 401 { 525 } else if kind == 402 { 350 } else { 310 },
+            Some(main), None, Some(HINSTANCE(module.0)), None,
+        )
+    };
+    match created {
+        Ok(window) => SETTINGS_CONTEXT.with(|slot| if let Some(value) = slot.borrow_mut().as_mut() { value.window = window; }),
+        Err(error) => {
+            SETTINGS_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+            let message = wide_null(&format!("无法创建设置窗口：{error}"));
+            unsafe { MessageBoxW(Some(main), PCWSTR(message.as_ptr()), w!("摸读"), MB_OK | MB_ICONERROR); }
+        }
+    }
+}
+
+unsafe fn scroll_by(hwnd: HWND, pixels: f32) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.offsets_dirty { rebuild_offsets(state); }
+            let total = state.offsets.last().copied().unwrap_or(0.0)
+                + state.config.margin_top + state.config.margin_bottom;
+            let max_scroll = (total - state.viewport_height).max(0.0);
+            let desired = (state.scroll_y + pixels).clamp(0.0, max_scroll);
+            state.scroll_y = snap_text_scroll(state, desired).clamp(0.0, max_scroll);
+            mark_reading_activity(state);
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+unsafe fn jump_chapter(hwnd: HWND, direction: i32) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        if state.offsets_dirty { rebuild_offsets(state); }
+        let current = (state.scroll_y - state.config.margin_top).max(0.0);
+        let paragraph = if direction > 0 {
+            state.chapters.iter().map(|chapter| chapter.paragraph)
+                .find(|paragraph| state.offsets.get(*paragraph).copied().unwrap_or(0.0) > current + 8.0)
+        } else {
+            state.chapters.iter().rev().map(|chapter| chapter.paragraph)
+                .find(|paragraph| state.offsets.get(*paragraph).copied().unwrap_or(0.0) < current - 8.0)
+        };
+        if let Some(paragraph) = paragraph {
+            state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+            mark_reading_activity(state);
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+unsafe fn zoom_text(hwnd: HWND, delta: f32) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.config.font_size = (state.config.font_size + delta).clamp(9.0, 72.0);
+            let _ = unsafe { apply_display_config(state) };
+            let _ = state.config.save();
+        }
+    });
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, true); }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        0x0006 => { // WM_ACTIVATE
+            if wparam.0 & 0xffff == 0 { unsafe { dismiss_annotation_tooltip(); } }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        0x0122 => { // WM_MENURBUTTON
+            let position = wparam.0;
+            let is_bookmark_menu = STATE.with(|slot| slot.borrow().as_ref()
+                .and_then(|state| state.bookmark_menu)
+                .map(|menu| menu.0 == lparam.0 as *mut core::ffi::c_void).unwrap_or(false));
+            if is_bookmark_menu && position >= 2 {
+                let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return LRESULT(0); };
+                let mut point = POINT::default();
+                unsafe {
+                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("删除书签"));
+                    let _ = GetCursorPos(&mut point);
+                    let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RECURSE,
+                        point.x, point.y, None, hwnd, None).0;
+                    let _ = DestroyMenu(menu);
+                    if command == 1 { delete_bookmark(hwnd, position - 2); }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let annotation_mode = STATE.with(|slot| {
+                slot.borrow().as_ref().map(|state| state.annotation_mode).unwrap_or(false)
+            });
+            if annotation_mode && (lparam.0 as u32 & 0xffff) == HTCLIENT as u32 {
+                if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_IBEAM) } { unsafe { SetCursor(Some(cursor)); } }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
+        WM_NCACTIVATE => {
+            let frameless = STATE.with(|slot| {
+                slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(false)
+            });
+            if frameless {
+                // DefWindowProc repaints an inactive caption here even after the frame
+                // was removed. A successful no-op keeps the borderless window clean
+                // when focus moves to another application.
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
+        WM_NCPAINT => {
+            let frameless = STATE.with(|slot| {
+                slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(false)
+            });
+            if frameless { LRESULT(0) }
+            else { unsafe { DefWindowProcW(hwnd, message, wparam, lparam) } }
+        }
+        WM_NCCALCSIZE => {
+            let frameless = STATE.with(|slot| {
+                slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(false)
+            });
+            if frameless { LRESULT(0) }
+            else { unsafe { DefWindowProcW(hwnd, message, wparam, lparam) } }
+        }
+        WM_NCHITTEST => {
+            if let Some(result) = unsafe { frameless_hit_test(hwnd, lparam) } { result }
+            else { unsafe { DefWindowProcW(hwnd, message, wparam, lparam) } }
+        }
+        WM_PAINT => {
+            let mut paint_struct = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut paint_struct) };
+            if let Err(error) = unsafe { paint(hwnd) } {
+                unsafe { update_title(hwnd, &format!("绘制错误：{error}")); }
+            }
+            unsafe { let _ = EndPaint(hwnd, &paint_struct); }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            unsafe { resize(hwnd) };
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            unsafe { persist_state(hwnd); }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            unsafe { wheel(hwnd, wparam, lparam) };
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let hide = STATE.with(|slot| {
+                let mut binding = slot.borrow_mut();
+                let Some(state) = binding.as_mut() else { return false; };
+                state.mouse_left_down = true;
+                mark_reading_activity(state);
+                let hide = state.config.both_buttons_hide && state.mouse_right_down;
+                if hide {
+                    state.mouse_left_down = false;
+                    state.mouse_right_down = false;
+                    state.mouse_chord_triggered = true;
+                }
+                hide
+            });
+            if hide { unsafe { persist_state(hwnd); instant_hide(hwnd); } }
+            else {
+                let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+                let began = STATE.with(|slot| {
+                    let mut binding = slot.borrow_mut();
+                    let Some(state) = binding.as_mut() else { return false; };
+                    if !state.annotation_mode { return false; }
+                    let Some((paragraph, offset)) = (unsafe { text_hit_at(state, x, y) }) else { return false; };
+                    state.selection = Some(TextSelection { paragraph, anchor: offset, focus: offset });
+                    state.selecting = true;
+                    true
+                });
+                if began { unsafe { SetCapture(hwnd); let _ = InvalidateRect(Some(hwnd), None, false); } }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            let (selecting, hover) = STATE.with(|slot| {
+                let mut binding = slot.borrow_mut();
+                let Some(state) = binding.as_mut() else { return (false, None); };
+                if state.annotation_mode && state.selecting {
+                    if let Some((paragraph, offset)) = unsafe { text_hit_at(state, x, y) }
+                        && let Some(selection) = state.selection.as_mut()
+                        && paragraph == selection.paragraph
+                    { selection.focus = offset; }
+                    (true, None)
+                } else {
+                    (false, annotation_at(state, x, y))
+                }
+            });
+            if selecting { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
+            else { unsafe { update_annotation_tooltip(hwnd, hover); } }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let hide = STATE.with(|slot| {
+                let mut binding = slot.borrow_mut();
+                let Some(state) = binding.as_mut() else { return false; };
+                state.mouse_right_down = true;
+                let hide = state.config.both_buttons_hide && state.mouse_left_down;
+                if hide {
+                    state.mouse_left_down = false;
+                    state.mouse_right_down = false;
+                    state.mouse_chord_triggered = true;
+                }
+                hide
+            });
+            if hide { unsafe { persist_state(hwnd); instant_hide(hwnd); } }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (should_click, ended_selection) = STATE.with(|slot| {
+                let mut binding = slot.borrow_mut();
+                let Some(state) = binding.as_mut() else { return (false, false); };
+                state.mouse_left_down = false;
+                let ended = state.selecting;
+                state.selecting = false;
+                if state.mouse_chord_triggered {
+                    if !state.mouse_right_down { state.mouse_chord_triggered = false; }
+                    (false, ended)
+                } else {
+                    (!ended, ended)
+                }
+            });
+            if ended_selection { unsafe { let _ = ReleaseCapture(); let _ = InvalidateRect(Some(hwnd), None, false); } }
+            if should_click { unsafe { click(hwnd, lparam); } }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let suppressed = STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.mouse_right_down = false;
+                    let suppressed = state.mouse_chord_triggered;
+                    if !state.mouse_left_down { state.mouse_chord_triggered = false; }
+                    return suppressed;
+                }
+                false
+            });
+            if suppressed { return LRESULT(0); }
+            let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            unsafe { show_text_context_menu(hwnd, x, y); }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let command = wparam.0 & 0xffff;
+            if (CMD_TOC_BASE..CMD_TOC_LIMIT).contains(&command) {
+                unsafe { jump_to_menu_chapter(hwnd, command - CMD_TOC_BASE); }
+                return LRESULT(0);
+            }
+            if (CMD_BOOKMARK_BASE..CMD_BOOKMARK_LIMIT).contains(&command) {
+                unsafe { jump_to_bookmark(hwnd, command - CMD_BOOKMARK_BASE); }
+                return LRESULT(0);
+            }
+            match command {
+                CMD_OPEN => if let Some(path) = unsafe { choose_book(hwnd) } { begin_load(hwnd, path); },
+                CMD_EXIT => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+                CMD_TRAY_SHOW => unsafe { restore_from_tray(hwnd); },
+                CMD_TRAY_EXIT => unsafe { exit_application(hwnd); },
+                CMD_TOGGLE_TOC => unsafe { toggle_toc(hwnd); },
+                CMD_SHOW_DIRECTORY => unsafe { show_directory_popup(hwnd); },
+                CMD_ADD_BOOKMARK => unsafe { add_bookmark(hwnd, None); },
+                CMD_REPORT => unsafe { generate_reading_report(hwnd); },
+                300 => {
+                    let summary = STATE.with(|slot| {
+                        slot.borrow().as_ref().map(|state| {
+                            state.stats.summary(state.path.as_ref().map(|path| path.to_string_lossy()).as_deref())
+                        }).unwrap_or_default()
+                    });
+                    let message = wide_null(&summary);
+                    unsafe { MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), w!("阅读统计"), MB_OK); }
+                }
+                401..=403 => unsafe { open_settings(hwnd, wparam.0 & 0xffff); },
+                501 => unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        w!("摸读支持 EPUB 与 TXT。\n\nF9：开启/关闭批注模式\nF10：显示/隐藏目录\nF12：显示/隐藏边框与导航\nESC：隐藏窗口（从托盘恢复）\nCtrl+O：打开书籍\n方向键：滚动正文\nCtrl+方向键：切换章节\nCtrl++ / Ctrl+-：调整字号\n\n加密 DRM 文件需要由书籍提供方授权解密后才能阅读。"),
+                        w!("摸读使用帮助"), MB_OK,
+                    );
+                },
+                502 => unsafe {
+                    MessageBoxW(Some(hwnd), w!("摸读 moread\n轻量、便携的 EPUB / TXT 阅读器\nRust + DirectWrite + WIC"), w!("关于摸读"), MB_OK);
+                },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let ctrl = unsafe { GetKeyState(0x11) } < 0;
+            match (ctrl, wparam.0) {
+                (_, 0x79) => unsafe { toggle_toc(hwnd); },       // F10
+                (_, 0x78) => {
+                    STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.annotation_mode = !state.annotation_mode;
+                        state.selection = None;
+                        state.selecting = false;
+                        if let Some(tooltip) = state.tooltip.take() { unsafe { let _ = DestroyWindow(tooltip); } }
+                    });
+                    let title = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.title.clone()).unwrap_or_default());
+                    unsafe { update_title(hwnd, &title); let _ = ReleaseCapture(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                }
+                (_, 0x7b) => unsafe { toggle_frameless(hwnd); }, // F12
+                (_, 0x1b) => {
+                    let hides = STATE.with(|slot| {
+                        slot.borrow().as_ref().map(|state| state.config.escape_hides).unwrap_or(false)
+                    });
+                    if hides { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+                }
+                (true, 0x4f) => if let Some(path) = unsafe { choose_book(hwnd) } { begin_load(hwnd, path); },
+                (true, 0xbb | 0x6b) => unsafe { zoom_text(hwnd, 1.0); },
+                (true, 0xbd | 0x6d) => unsafe { zoom_text(hwnd, -1.0); },
+                (true, 0x25) => unsafe { jump_chapter(hwnd, -1); },
+                (true, 0x27) => unsafe { jump_chapter(hwnd, 1); },
+                (false, 0x25) => {
+                    let page = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.viewport_height * 0.9).unwrap_or(500.0));
+                    unsafe { scroll_by(hwnd, -page); }
+                }
+                (false, 0x27) => {
+                    let page = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.viewport_height * 0.9).unwrap_or(500.0));
+                    unsafe { scroll_by(hwnd, page); }
+                }
+                (false, 0x26) => unsafe { scroll_by(hwnd, -48.0); },
+                (false, 0x28) => unsafe { scroll_by(hwnd, 48.0); },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            match lparam.0 as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => unsafe { restore_from_tray(hwnd); },
+                WM_RBUTTONUP => unsafe { show_tray_menu(hwnd); },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let actively_reading = wparam.0 == 1
+                && unsafe { IsWindowVisible(hwnd).as_bool() }
+                && !unsafe { IsIconic(hwnd).as_bool() }
+                && unsafe { GetForegroundWindow() } == hwnd;
+            if actively_reading {
+                STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut()
+                        && state.path.is_some()
+                        && state.last_reading_activity.map(|instant| instant.elapsed() <= Duration::from_secs(180)).unwrap_or(false)
+                    {
+                        let book = state.path.as_ref().map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        state.stats.add_second(&book);
+                        if state.stats.session_seconds % 60 == 0 { state.stats.save(); }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_BOOK_READY => {
+            let result = unsafe {
+                Box::from_raw(lparam.0 as *mut std::result::Result<BookDocument, String>)
+            };
+            match *result {
+                Ok(document) => {
+                    let title = document.title.clone();
+                    STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() { set_document(state, document); }
+                    });
+                    unsafe {
+                        rebuild_navigation_toc(hwnd);
+                        rebuild_bookmark_menu(hwnd);
+                        update_title(hwnd, &title);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                Err(error) => {
+                    unsafe { update_title(hwnd, "载入失败"); }
+                    let message = wide_null(&error);
+                    unsafe { MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), w!("无法打开书籍"), MB_OK | MB_ICONERROR); }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                persist_state(hwnd);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            STATE.with(|slot| *slot.borrow_mut() = None);
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let mut config = AppConfig::load();
+        if !config.progress_bar_reserved {
+            config.progress_bar_reserved = true;
+            if !config.frameless {
+                config.window_height = (config.window_height + PROGRESS_BAR_HEIGHT as i32).min(4320);
+            }
+            let _ = config.save();
+        }
+        let window_x = if config.window_x == i32::MIN { CW_USEDEFAULT } else { config.window_x };
+        let window_y = if config.window_y == i32::MIN { CW_USEDEFAULT } else { config.window_y };
+        let window_width = config.window_width;
+        let window_height = config.window_height;
+        let restore_path = config.book_path.clone();
+        let restore_frameless = config.frameless;
+        let restore_taskbar_hidden = config.hide_taskbar_icon;
+        STATE.with(|slot| -> Result<()> {
+            *slot.borrow_mut() = Some(initialize_state(config)?);
+            Ok(())
+        })?;
+        let module = GetModuleHandleW(None)?;
+        let instance = HINSTANCE(module.0);
+        let class_name = w!("MoreadRustWindow");
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(Some(instance), PCWSTR(102usize as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let settings_class = WNDCLASSW {
+            lpfnWndProc: Some(settings_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("MoreadSettingsWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&settings_class);
+        let picker_class = WNDCLASSW {
+            lpfnWndProc: Some(picker_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_CROSS)?,
+            lpszClassName: w!("MoreadPickerWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&picker_class);
+        let annotation_class = WNDCLASSW {
+            lpfnWndProc: Some(annotation_dialog_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("MoreadAnnotationWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&annotation_class);
+        let directory_class = WNDCLASSW {
+            lpfnWndProc: Some(directory_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("MoreadDirectoryWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&directory_class);
+        let (menu, toc_menu, bookmark_menu) = create_main_menu()?;
+        STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.menu = Some(menu);
+                state.toc_menu = Some(toc_menu);
+                state.bookmark_menu = Some(bookmark_menu);
+            }
+        });
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE::default(), class_name, w!("摸读 moread"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, window_x, window_y, window_width, window_height,
+            None, Some(menu), Some(instance), Some(null_mut()),
+        )?;
+        let _ = add_tray_icon(window);
+        let _ = SetTimer(Some(window), 1, 1000, None);
+        let _ = ShowWindow(window, SW_SHOW);
+        apply_taskbar_visibility(window, restore_taskbar_hidden);
+        if restore_frameless { set_frameless(window, true, false); }
+        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from).or(restore_path) {
+            begin_load(window, path);
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).into() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
