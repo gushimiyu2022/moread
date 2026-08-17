@@ -40,10 +40,11 @@ use windows::{
                 DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
             },
             Gdi::{
-                BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, EndPaint, GetDC, GetDeviceCaps, GetPixel, GetStockObject,
-                GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, ScreenToClient, SetBkColor, SetDCBrushColor,
+                BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, DrawTextW, EndPaint, GetDC, GetDeviceCaps, GetPixel, GetStockObject,
+                GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor,
                 SetTextColor, PAINTSTRUCT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-                DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, LOGFONTW, LOGPIXELSY, OUT_DEFAULT_PRECIS,
+                DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HBRUSH, HGDIOBJ,
+                LOGFONTW, LOGPIXELSY, OUT_DEFAULT_PRECIS, TRANSPARENT, WHITE_BRUSH,
                 MONITORINFO, MONITOR_DEFAULTTONEAREST,
             },
             Imaging::{
@@ -81,7 +82,7 @@ use windows::{
             LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX, LB_SETCURSEL, LB_SETTOPINDEX,
             LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
             SB_VERT,
-            BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, SW_HIDE, SW_SHOW,
+            BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, SW_HIDE, SW_SHOW,
             SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_NOZORDER,
@@ -263,6 +264,7 @@ thread_local! {
     static PICKER_CONTEXT: RefCell<Option<PickerContext>> = const { RefCell::new(None) };
     static ANNOTATION_CONTEXT: RefCell<Option<AnnotationDialogContext>> = const { RefCell::new(None) };
     static INPUT_CONTEXT: RefCell<Option<InputDialogContext>> = const { RefCell::new(None) };
+    static STATS_CONTEXT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 struct SettingsContext {
@@ -951,8 +953,8 @@ unsafe fn create_main_menu() -> Result<(
         AppendMenuW(bookmarks, MF_SEPARATOR, 0, w!(""))?;
         AppendMenuW(bookmarks, MF_STRING | MF_GRAYED, 0, w!("本书暂无书签"))?;
         AppendMenuW(root, MF_POPUP, bookmarks.0 as usize, w!("书签"))?;
-        AppendMenuW(statistics, MF_STRING, 300, w!("查看阅读统计"))?;
-        AppendMenuW(statistics, MF_STRING, CMD_REPORT, w!("查看阅读报告"))?;
+        AppendMenuW(statistics, MF_STRING, 300, w!("阅读统计"))?;
+        AppendMenuW(statistics, MF_STRING, CMD_REPORT, w!("阅读报告"))?;
         AppendMenuW(root, MF_POPUP, statistics.0 as usize, w!("统计"))?;
         AppendMenuW(settings, MF_STRING, 401, w!("文本设置…"))?;
         AppendMenuW(settings, MF_STRING, 402, w!("基本设置…"))?;
@@ -1809,10 +1811,16 @@ unsafe fn update_annotation_tooltip(hwnd: HWND, annotation_index: Option<usize>)
     let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
     let created = unsafe { CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-        w!("STATIC"), PCWSTR(text.as_ptr()), WS_POPUP | WS_BORDER,
-        point.x + 14, point.y + 18, 340, 76, Some(hwnd), None, Some(HINSTANCE(module.0)), None,
+        w!("EDIT"), PCWSTR(text.as_ptr()),
+        WS_POPUP | WS_BORDER | WS_VSCROLL |
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+        point.x + 14, point.y + 18, 340, 132, Some(hwnd), None, Some(HINSTANCE(module.0)), None,
     ) };
     if let Ok(tooltip) = created {
+        let font = ui_font();
+        if font != 0 {
+            unsafe { let _ = SendMessageW(tooltip, WM_SETFONT, Some(WPARAM(font)), Some(LPARAM(1))); }
+        }
         unsafe { let _ = ShowWindow(tooltip, SW_SHOWNOACTIVATE); }
         STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() { state.tooltip = Some(tooltip); });
     }
@@ -2048,6 +2056,73 @@ unsafe extern "system" fn input_dialog_proc(window: HWND, message: u32, wparam: 
     }
 }
 
+unsafe extern "system" fn stats_dialog_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_PAINT => {
+            let mut paint_struct = PAINTSTRUCT::default();
+            let dc = unsafe { BeginPaint(window, &mut paint_struct) };
+            let summary = STATS_CONTEXT.with(|slot| slot.borrow().as_ref().cloned().unwrap_or_default());
+            let mut rect = RECT::default();
+            unsafe { let _ = GetClientRect(window, &mut rect); }
+            let text = wide_null(&summary);
+            unsafe {
+                let font = stats_font();
+                let previous = if font != 0 {
+                    SelectObject(dc, HGDIOBJ(font as *mut core::ffi::c_void))
+                } else {
+                    HGDIOBJ::default()
+                };
+                SetBkMode(dc, TRANSPARENT);
+                let mut text = text;
+                let _ = DrawTextW(dc, &mut text, &mut rect, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+                if font != 0 { SelectObject(dc, previous); }
+                let _ = EndPaint(window, &paint_struct);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1b || wparam.0 == 0x0d { unsafe { let _ = DestroyWindow(window); } }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            unsafe { let _ = DestroyWindow(window); }
+            LRESULT(0)
+        }
+        WM_CLOSE => { unsafe { let _ = DestroyWindow(window); } LRESULT(0) }
+        WM_DESTROY => { STATS_CONTEXT.with(|slot| *slot.borrow_mut() = None); LRESULT(0) }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn open_stats_dialog(main: HWND, summary: &str) {
+    STATS_CONTEXT.with(|slot| *slot.borrow_mut() = Some(summary.to_owned()));
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    unsafe { let _ = GetClientRect(main, &mut client); let _ = ClientToScreen(main, &mut origin); }
+    let content_left = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+        if state.show_toc { TOC_WIDTH as i32 } else { 0 }
+    }).unwrap_or(0));
+    let content_width = (client.right - client.left - content_left).max(180);
+    let content_height = STATE.with(|slot| slot.borrow().as_ref()
+        .map(|state| state.viewport_height as i32).unwrap_or(client.bottom - client.top)).max(100);
+    let (text_width, text_height) = measure_stats_text(summary, (content_width - 72).clamp(160, 480));
+    let width = (text_width + 72).clamp(200, content_width);
+    let height = (text_height + 76).clamp(110, content_height);
+    let x = origin.x + content_left + (content_width - width) / 2;
+    let y = origin.y + (content_height - height) / 2;
+    let title = wide_null("阅读统计");
+    if let Ok(window) = unsafe { CreateWindowExW(
+        WINDOW_EX_STYLE::default(), w!("MoreadStatsWindow"), PCWSTR(title.as_ptr()),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, width, height, Some(main), None, Some(HINSTANCE(module.0)), None,
+    ) } {
+        unsafe { let _ = SetFocus(Some(window)); }
+    } else {
+        STATS_CONTEXT.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
     if ANNOTATION_CONTEXT.with(|slot| slot.borrow().is_some()) { return; }
     ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = Some(AnnotationDialogContext { main, selection }));
@@ -2100,8 +2175,9 @@ unsafe extern "system" fn annotation_dialog_proc(window: HWND, message: u32, wpa
                 );
                 let _ = create_control(window, w!("STATIC"), "批注内容", WS_CHILD | WS_VISIBLE, 12, note_label_y, (width - 24).max(80), 20, 0);
                 let _ = create_control(
-                    window, w!("EDIT"), "", WS_CHILD | WS_VISIBLE | WS_BORDER |
-                        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN) as u32),
+                    window, w!("EDIT"), "",
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+                        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32),
                     12, note_edit_y, (width - 24).max(80), edit_height, 2101,
                 );
                 let _ = create_control(window, w!("BUTTON"), "确定", WS_CHILD | WS_VISIBLE, (width - 176).max(4), button_y, 78, 28, 1);
@@ -2218,6 +2294,33 @@ fn ui_font() -> usize {
         );
         font.0 as usize
     })
+}
+
+fn stats_font() -> usize {
+    static FONT: OnceLock<usize> = OnceLock::new();
+    *FONT.get_or_init(|| unsafe {
+        let font = CreateFontW(
+            -18, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32, w!("宋体"),
+        );
+        font.0 as usize
+    })
+}
+
+/// 用统计字体测量换行后的文本尺寸（像素），用于让弹窗贴合内容。
+fn measure_stats_text(summary: &str, max_width: i32) -> (i32, i32) {
+    let dc = unsafe { GetDC(None) };
+    let mut text = wide_null(summary);
+    let mut rect = RECT { left: 0, top: 0, right: max_width.max(1), bottom: 0 };
+    unsafe {
+        let font = stats_font();
+        let previous = SelectObject(dc, HGDIOBJ(font as *mut core::ffi::c_void));
+        let _ = DrawTextW(dc, &mut text, &mut rect, DT_CALCRECT | DT_WORDBREAK);
+        SelectObject(dc, previous);
+        ReleaseDC(None, dc);
+    }
+    ((rect.right - rect.left).max(0), (rect.bottom - rect.top).max(0))
 }
 
 unsafe fn edit(parent: HWND, label: &str, value: &str, y: i32, id: isize) -> Result<()> {
@@ -2906,8 +3009,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                             state.stats.summary(state.path.as_ref().map(|path| path.to_string_lossy()).as_deref())
                         }).unwrap_or_default()
                     });
-                    let message = wide_null(&summary);
-                    unsafe { MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), w!("阅读统计"), MB_OK); }
+                    unsafe { open_stats_dialog(hwnd, &summary); }
                 }
                 401..=403 => unsafe { open_settings(hwnd, wparam.0 & 0xffff); },
                 501 => unsafe {
@@ -3123,6 +3225,15 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&input_class);
+        let stats_class = WNDCLASSW {
+            lpfnWndProc: Some(stats_dialog_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+            lpszClassName: w!("MoreadStatsWindow"),
+            ..Default::default()
+        };
+        RegisterClassW(&stats_class);
         let directory_class = WNDCLASSW {
             lpfnWndProc: Some(directory_proc),
             hInstance: instance,
