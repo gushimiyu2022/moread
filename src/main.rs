@@ -10,7 +10,7 @@ mod storage;
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut, sync::OnceLock, thread, time::{Duration, Instant}};
 use book::{load_book, BookBlock, BookDocument, Chapter};
 use config::AppConfig;
-use notes::{Annotation, Bookmark, NotesStore};
+use notes::{Annotation, AnnotationSpan, Bookmark, NotesStore};
 use stats::ReadingStats;
 use windows::{
     core::{w, BOOL, PCWSTR, PWSTR, Result},
@@ -27,11 +27,12 @@ use windows::{
             },
             DirectWrite::{
                 DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_WORD_WRAPPING_NO_WRAP,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
                 IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
-                DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_GDI_CLASSIC,
+                DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC,
                 DWRITE_HIT_TEST_METRICS,
             },
             Dwm::{
@@ -39,10 +40,10 @@ use windows::{
                 DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
             },
             Gdi::{
-                BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, EndPaint, GetDC, GetPixel, GetStockObject,
+                BeginPaint, ClientToScreen, CreateFontW, DC_BRUSH, EndPaint, GetDC, GetDeviceCaps, GetPixel, GetStockObject,
                 GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, ScreenToClient, SetBkColor, SetDCBrushColor,
                 SetTextColor, PAINTSTRUCT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-                DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
+                DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, LOGFONTW, LOGPIXELSY, OUT_DEFAULT_PRECIS,
                 MONITORINFO, MONITOR_DEFAULTTONEAREST,
             },
             Imaging::{
@@ -77,7 +78,7 @@ use windows::{
             HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
             IDC_CROSS, IDI_APPLICATION, LWA_ALPHA, MB_ICONERROR, MB_OK, MF_BYPOSITION,
             MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-            LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX, LB_SETTOPINDEX,
+            LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX, LB_SETCURSEL, LB_SETTOPINDEX,
             LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
             SB_VERT,
             BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, SW_HIDE, SW_SHOW,
@@ -96,7 +97,12 @@ use windows::{
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
             WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
         },
-        UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST},
+        UI::Controls::Dialogs::{
+            ChooseColorW, ChooseFontW, GetOpenFileNameW, CHOOSECOLORW, CHOOSEFONTW,
+            CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CF_FORCEFONTEXIST,
+            CF_INITTOLOGFONTSTRUCT, CF_LIMITSIZE, CF_SCREENFONTS,
+            OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST,
+        },
     },
 };
 use windows_numerics::Vector2;
@@ -135,14 +141,69 @@ struct Paragraph {
 
 #[derive(Clone, Copy, Debug)]
 struct TextSelection {
-    paragraph: usize,
+    anchor_paragraph: usize,
     anchor: usize,
+    focus_paragraph: usize,
     focus: usize,
 }
 
 impl TextSelection {
-    fn range(self) -> (usize, usize) { (self.anchor.min(self.focus), self.anchor.max(self.focus)) }
-    fn is_empty(self) -> bool { self.anchor == self.focus }
+    /// 选择起点（按段落优先排序），返回 (段落, 段内偏移)。
+    fn start(self) -> (usize, usize) {
+        if self.focus_paragraph < self.anchor_paragraph
+            || (self.focus_paragraph == self.anchor_paragraph && self.focus < self.anchor)
+        {
+            (self.focus_paragraph, self.focus)
+        } else {
+            (self.anchor_paragraph, self.anchor)
+        }
+    }
+
+    /// 选择终点（按段落优先排序）。
+    fn end(self) -> (usize, usize) {
+        if self.focus_paragraph < self.anchor_paragraph
+            || (self.focus_paragraph == self.anchor_paragraph && self.focus < self.anchor)
+        {
+            (self.anchor_paragraph, self.anchor)
+        } else {
+            (self.focus_paragraph, self.focus)
+        }
+    }
+
+    fn is_empty(self) -> bool { self.start() == self.end() }
+
+    /// 选择在指定段落内的源码区间（不含首行缩进前缀）。
+    /// 区间终点为 usize::MAX 表示一直延伸到该段末尾。
+    fn range_in(self, paragraph: usize) -> Option<(usize, usize)> {
+        let (start_paragraph, start) = self.start();
+        let (end_paragraph, end) = self.end();
+        if paragraph < start_paragraph || paragraph > end_paragraph { return None; }
+        if start_paragraph == end_paragraph { return Some((start, end)); }
+        if paragraph == start_paragraph { return Some((start, usize::MAX)); }
+        if paragraph == end_paragraph { return Some((0, end)); }
+        Some((0, usize::MAX))
+    }
+}
+
+/// 将（可能跨段的）选择展开为逐段落的源码区间；终点 usize::MAX 表示该段全部选中。
+/// 起点与终点落在同一偏移（空选择）时不产生区间。
+fn selection_spans(
+    selection: TextSelection,
+    paragraph_len: impl Fn(usize) -> usize,
+) -> Vec<(usize, usize, usize)> {
+    let (start_paragraph, start) = selection.start();
+    let (end_paragraph, end) = selection.end();
+    let mut spans = Vec::new();
+    if start_paragraph == end_paragraph {
+        if start != end { spans.push((start_paragraph, start, end)); }
+        return spans;
+    }
+    spans.push((start_paragraph, start, paragraph_len(start_paragraph)));
+    for paragraph in start_paragraph + 1..end_paragraph {
+        spans.push((paragraph, 0, paragraph_len(paragraph)));
+    }
+    if end > 0 { spans.push((end_paragraph, 0, end)); }
+    spans
 }
 
 struct ReaderState {
@@ -170,6 +231,7 @@ struct ReaderState {
     show_toc: bool,
     toc_scroll: usize,
     scroll_y: f32,
+    layout_anchor: Option<(usize, f32)>,
     viewport_height: f32,
     config: AppConfig,
     menu: Option<windows::Win32::UI::WindowsAndMessaging::HMENU>,
@@ -209,6 +271,8 @@ struct SettingsContext {
     kind: usize,
     preview_text_color: u32,
     preview_bg_color: u32,
+    preview_font_weight: i32,
+    preview_font_italic: bool,
 }
 
 struct PickerContext {
@@ -297,12 +361,42 @@ fn reading_progress(state: &ReaderState) -> (usize, usize, f32) {
     (read, total, read as f32 * 100.0 / total as f32)
 }
 
+fn current_chapter_index(state: &ReaderState) -> Option<usize> {
+    if state.chapters.is_empty() || state.offsets.is_empty() { return None; }
+    let paragraph = state.offsets.partition_point(|offset| *offset <= state.scroll_y + 1.0)
+        .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+    state.chapters.iter().enumerate().rev()
+        .find(|(_, chapter)| chapter.paragraph <= paragraph).map(|(index, _)| index)
+}
+
+fn capture_layout_anchor(state: &mut ReaderState) -> Option<(usize, f32)> {
+    if state.paragraphs.is_empty() { return None; }
+    if state.offsets_dirty { rebuild_offsets(state); }
+    let paragraph = state.offsets.partition_point(|offset| *offset <= state.scroll_y)
+        .saturating_sub(1).min(state.paragraphs.len().saturating_sub(1));
+    let base = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+    let height = state.paragraphs.get(paragraph).map(|item| item.height).unwrap_or(1.0).max(1.0);
+    Some((paragraph, ((state.scroll_y - base) / height).clamp(0.0, 1.0)))
+}
+
+fn restore_layout_anchor(state: &mut ReaderState, anchor: (usize, f32)) {
+    if state.offsets_dirty { rebuild_offsets(state); }
+    let paragraph = anchor.0.min(state.paragraphs.len().saturating_sub(1));
+    let base = state.offsets.get(paragraph).copied().unwrap_or(0.0);
+    let height = state.paragraphs.get(paragraph).map(|item| item.height).unwrap_or(1.0).max(1.0);
+    let total = state.offsets.last().copied().unwrap_or(0.0)
+        + state.config.margin_top + state.config.margin_bottom;
+    state.scroll_y = (base + height * anchor.1)
+        .clamp(0.0, (total - state.viewport_height).max(0.0));
+}
+
 unsafe fn create_text_format(factory: &IDWriteFactory, config: &AppConfig) -> Result<IDWriteTextFormat> {
     let font_face = wide_null(&config.font_face);
     let format = unsafe {
         factory.CreateTextFormat(
-            PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT(config.font_weight),
+            if config.font_italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
+            DWRITE_FONT_STRETCH_NORMAL,
             config.font_size, w!("zh-CN"),
         )?
     };
@@ -317,7 +411,8 @@ unsafe fn create_text_format(factory: &IDWriteFactory, config: &AppConfig) -> Re
 unsafe fn create_toc_format(factory: &IDWriteFactory, config: &AppConfig) -> Result<IDWriteTextFormat> {
     let font_face = wide_null(&config.font_face);
     let format = unsafe { factory.CreateTextFormat(
-        PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        PCWSTR(font_face.as_ptr()), None, DWRITE_FONT_WEIGHT(config.font_weight),
+        if config.font_italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
         DWRITE_FONT_STRETCH_NORMAL, config.font_size.clamp(14.0, 22.0), w!("zh-CN"),
     )? };
     unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?; }
@@ -382,10 +477,10 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
     let rendering_params = unsafe {
         dwrite_factory.CreateCustomRenderingParams(
             2.2,
-            1.15,
+            0.72,
             1.0,
             DWRITE_PIXEL_GEOMETRY_RGB,
-            DWRITE_RENDERING_MODE_GDI_CLASSIC,
+            DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC,
         )?
     };
     let mut state = ReaderState {
@@ -416,6 +511,7 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
         show_toc: config.show_toc,
         toc_scroll: 0,
         scroll_y: 0.0,
+        layout_anchor: None,
         viewport_height: 1.0,
         config,
         menu: None,
@@ -874,7 +970,10 @@ fn book_key(state: &ReaderState) -> Option<String> {
 }
 
 fn mark_reading_activity(state: &mut ReaderState) {
-    if state.path.is_some() { state.last_reading_activity = Some(Instant::now()); }
+    if state.path.is_some() {
+        state.last_reading_activity = Some(Instant::now());
+        state.layout_anchor = None;
+    }
 }
 
 fn bookmark_percent(state: &ReaderState, bookmark: &Bookmark) -> f32 {
@@ -1021,13 +1120,13 @@ unsafe extern "system" fn directory_proc(window: HWND, message: u32, wparam: WPA
                 0, 0, (rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1), 3100,
             ) };
             if let Ok(list) = list {
-                let entries = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
+                let (entries, active) = STATE.with(|slot| slot.borrow().as_ref().map(|state| {
                     let mut values = Vec::with_capacity(state.chapters.len() + 1);
                     values.push("折叠/展开侧边目录".to_owned());
                     values.extend(state.chapters.iter().map(|chapter| {
                         format!("{}{}", "　".repeat(chapter.depth.min(8)), chapter.title)
                     }));
-                    values
+                    (values, current_chapter_index(state).map(|index| index + 1))
                 }).unwrap_or_default());
                 for entry in entries {
                     let entry = wide_null(&entry);
@@ -1035,6 +1134,13 @@ unsafe extern "system" fn directory_proc(window: HWND, message: u32, wparam: WPA
                 }
                 unsafe { let _ = ShowScrollBar(list, SB_VERT, false); }
                 unsafe { let _ = SetWindowSubclass(list, Some(directory_list_proc), 1, 0); }
+                if let Some(active) = active {
+                    unsafe {
+                        let _ = SendMessageW(list, LB_SETCURSEL, Some(WPARAM(active)), None);
+                        let top = active.saturating_sub(8);
+                        let _ = SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(top)), None);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -1202,8 +1308,8 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
         let current_annotations: Vec<Annotation> = book_key(state).map(|key| {
             state.notes.annotations.iter().filter(|item| item.book == key).cloned().collect()
         }).unwrap_or_default();
-        let content_left = if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left };
-        let content_width = (width as f32 - content_left - state.config.margin_right).max(80.0);
+        let content_left = (if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left }).round();
+        let content_width = (width as f32 - content_left - state.config.margin_right.round()).floor().max(80.0);
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&color_f(state.config.background_color)));
@@ -1212,13 +1318,22 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
         }
+        if state.offsets_dirty { rebuild_offsets(state); }
         if state.show_toc {
+            let active_chapter = current_chapter_index(state);
             unsafe {
                 target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: TOC_WIDTH, bottom: reading_height }, &toc_brush);
             }
             let visible_rows = (reading_height / TOC_ROW_HEIGHT).ceil() as usize + 1;
             let end_row = (state.toc_scroll + visible_rows).min(state.chapters.len());
             for index in state.toc_scroll..end_row {
+                let row_top = ((index - state.toc_scroll) as f32) * TOC_ROW_HEIGHT;
+                if active_chapter == Some(index) {
+                    unsafe { target.FillRectangle(
+                        &D2D_RECT_F { left: 0.0, top: row_top, right: TOC_WIDTH, bottom: row_top + TOC_ROW_HEIGHT },
+                        &selection_brush,
+                    ); }
+                }
                 let indent = state.chapters[index].depth as f32 * 14.0;
                 if state.toc_layouts[index].is_none() {
                     let available = (TOC_WIDTH - 28.0 - indent).max(80.0);
@@ -1236,14 +1351,11 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
                 }
                 unsafe {
                     target.DrawTextLayout(
-                        Vector2 { X: 14.0 + indent, Y: ((index - state.toc_scroll) as f32) * TOC_ROW_HEIGHT + 5.0 },
+                        Vector2 { X: 14.0 + indent, Y: row_top + 5.0 },
                         state.toc_layouts[index].as_ref().unwrap(), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 }
             }
-        }
-        if state.offsets_dirty {
-            rebuild_offsets(state);
         }
         let cache_top = -reading_height * 1.5;
         let cache_bottom = reading_height * 2.5;
@@ -1253,7 +1365,7 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
         let end = state.offsets.partition_point(|offset| *offset <= logical_bottom).min(state.paragraphs.len());
         let mut changed_height = false;
         for index in start..end {
-            let y = state.config.margin_top + state.offsets[index] - state.scroll_y;
+            let y = (state.config.margin_top + state.offsets[index] - state.scroll_y).round();
             let paragraph = &mut state.paragraphs[index];
             if y + paragraph.height >= cache_top && y <= cache_bottom {
                 if paragraph.blank && state.config.compress_blank_lines {
@@ -1323,16 +1435,22 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
                             &D2D_RECT_F { left: content_left, top: full_top, right: content_left + content_width, bottom: full_bottom },
                             D2D1_ANTIALIAS_MODE_ALIASED,
                         ); }
-                        if let Some(selection) = selection.filter(|selection| selection.paragraph == index && !selection.is_empty()) {
-                            let (start, end) = selection.range();
-                            for metric in unsafe { text_range_metrics(
-                                paragraph.layout.as_ref().unwrap(), start + prefix, end - start,
-                                content_left, y,
-                            ) } {
-                                unsafe { target.FillRectangle(&D2D_RECT_F {
-                                    left: metric.left, top: metric.top,
-                                    right: metric.left + metric.width, bottom: metric.top + metric.height,
-                                }, &selection_brush); }
+                        if let Some(selection) = selection.filter(|selection| !selection.is_empty()) {
+                            let source_len = paragraph.source.encode_utf16().count();
+                            if let Some((start, end)) = selection.range_in(index) {
+                                let start = start.min(source_len);
+                                let end = end.min(source_len);
+                                if start < end {
+                                    for metric in unsafe { text_range_metrics(
+                                        paragraph.layout.as_ref().unwrap(), start + prefix, end - start,
+                                        content_left, y,
+                                    ) } {
+                                        unsafe { target.FillRectangle(&D2D_RECT_F {
+                                            left: metric.left, top: metric.top,
+                                            right: metric.left + metric.width, bottom: metric.top + metric.height,
+                                        }, &selection_brush); }
+                                    }
+                                }
                             }
                         }
                         unsafe {
@@ -1343,17 +1461,24 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                             );
                         }
-                        for annotation in current_annotations.iter().filter(|item| item.paragraph == index) {
-                            for metric in unsafe { text_range_metrics(
-                                paragraph.layout.as_ref().unwrap(), annotation.start + prefix,
-                                annotation.end.saturating_sub(annotation.start), content_left, y,
-                            ) } {
-                                let line_y = metric.top + metric.height - 1.0;
-                                unsafe { target.DrawLine(
-                                    Vector2 { X: metric.left, Y: line_y },
-                                    Vector2 { X: metric.left + metric.width, Y: line_y },
-                                    &annotation_brush, 1.0, None,
-                                ); }
+                        let source_len = paragraph.source.encode_utf16().count();
+                        for annotation in current_annotations.iter() {
+                            for (span_paragraph, start, end) in annotation.spans() {
+                                if span_paragraph != index { continue; }
+                                let start = start.min(source_len);
+                                let end = end.min(source_len);
+                                if start >= end { continue; }
+                                for metric in unsafe { text_range_metrics(
+                                    paragraph.layout.as_ref().unwrap(), start + prefix,
+                                    end - start, content_left, y,
+                                ) } {
+                                    let line_y = metric.top + metric.height - 1.0;
+                                    unsafe { target.DrawLine(
+                                        Vector2 { X: metric.left, Y: line_y },
+                                        Vector2 { X: metric.left + metric.width, Y: line_y },
+                                        &annotation_brush, 1.0, None,
+                                    ); }
+                                }
                             }
                         }
                         unsafe { target.PopAxisAlignedClip(); }
@@ -1363,7 +1488,12 @@ unsafe fn paint(hwnd: HWND) -> Result<()> {
         }
         if changed_height {
             state.offsets_dirty = true;
+            if let Some(anchor) = state.layout_anchor {
+                restore_layout_anchor(state, anchor);
+            }
             unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        } else {
+            state.layout_anchor = None;
         }
         unsafe { target.PopAxisAlignedClip(); }
         if !state.config.frameless && state.path.is_some() && state.total_text_chars > 0 {
@@ -1523,7 +1653,7 @@ fn display_prefix(state: &ReaderState, paragraph: usize) -> usize {
 
 unsafe fn text_hit_at(state: &mut ReaderState, x: i32, y: i32) -> Option<(usize, usize)> {
     if state.path.is_none() || y < 0 || y as f32 >= state.viewport_height { return None; }
-    let content_left = if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left };
+    let content_left = (if state.show_toc { TOC_WIDTH + state.config.margin_left } else { state.config.margin_left }).round();
     if (x as f32) < content_left { return None; }
     if state.offsets_dirty { rebuild_offsets(state); }
     let logical = state.scroll_y + y as f32 - state.config.margin_top;
@@ -1533,7 +1663,7 @@ unsafe fn text_hit_at(state: &mut ReaderState, x: i32, y: i32) -> Option<(usize,
     let item = state.paragraphs.get(paragraph)?;
     if item.image.is_some() { return None; }
     let layout = item.layout.as_ref()?;
-    let screen_y = state.config.margin_top + state.offsets[paragraph] - state.scroll_y;
+    let screen_y = (state.config.margin_top + state.offsets[paragraph] - state.scroll_y).round();
     let mut trailing = BOOL(0);
     let mut inside = BOOL(0);
     let mut metrics = DWRITE_HIT_TEST_METRICS::default();
@@ -1552,10 +1682,18 @@ unsafe fn text_hit_at(state: &mut ReaderState, x: i32, y: i32) -> Option<(usize,
 }
 
 fn selected_text(state: &ReaderState, selection: TextSelection) -> String {
-    let Some(item) = state.paragraphs.get(selection.paragraph) else { return String::new(); };
-    let utf16: Vec<u16> = item.source.encode_utf16().collect();
-    let (start, end) = selection.range();
-    String::from_utf16_lossy(&utf16[start.min(utf16.len())..end.min(utf16.len())])
+    let paragraph_len = |paragraph: usize| {
+        state.paragraphs.get(paragraph).map(|item| item.source.encode_utf16().count()).unwrap_or(0)
+    };
+    let mut parts = Vec::new();
+    for (paragraph, start, end) in selection_spans(selection, paragraph_len) {
+        let Some(item) = state.paragraphs.get(paragraph) else { continue; };
+        let utf16: Vec<u16> = item.source.encode_utf16().collect();
+        let end = end.min(utf16.len());
+        if start >= end { continue; }
+        parts.push(String::from_utf16_lossy(&utf16[start.min(utf16.len())..end]));
+    }
+    parts.join("\n")
 }
 
 fn short_label(value: &str) -> String {
@@ -1571,8 +1709,8 @@ unsafe fn add_bookmark(hwnd: HWND, selection: Option<TextSelection>) {
         let Some(book) = book_key(state) else { return; };
         if state.offsets_dirty { rebuild_offsets(state); }
         let (paragraph, offset, label) = if let Some(selection) = selection.filter(|value| !value.is_empty()) {
-            let (start, _) = selection.range();
-            (selection.paragraph, start, short_label(&selected_text(state, selection)))
+            let (paragraph, start) = selection.start();
+            (paragraph, start, short_label(&selected_text(state, selection)))
         } else {
             let logical = (state.scroll_y - state.config.margin_top).max(0.0);
             let paragraph = state.offsets.partition_point(|value| *value <= logical)
@@ -1684,7 +1822,10 @@ fn annotation_at(state: &mut ReaderState, x: i32, y: i32) -> Option<usize> {
     let (paragraph, offset) = unsafe { text_hit_at(state, x, y) }?;
     let key = book_key(state)?;
     state.notes.annotations.iter().position(|item| {
-        item.book == key && item.paragraph == paragraph && offset >= item.start && offset < item.end
+        item.book == key
+            && item.spans().any(|(span_paragraph, start, end)| {
+                span_paragraph == paragraph && offset >= start && offset < end
+            })
     })
 }
 
@@ -1693,23 +1834,31 @@ unsafe fn commit_annotation(selection: TextSelection, note: String) {
         let mut binding = slot.borrow_mut();
         let Some(state) = binding.as_mut() else { return; };
         let Some(book) = book_key(state) else { return; };
-        let (start, end) = selection.range();
-        if start == end || note.trim().is_empty() { return; }
+        if note.trim().is_empty() { return; }
+        let paragraph_len = |paragraph: usize| {
+            state.paragraphs.get(paragraph).map(|item| item.source.encode_utf16().count()).unwrap_or(0)
+        };
+        let spans = selection_spans(selection, paragraph_len);
+        if spans.is_empty() { return; }
         let text = selected_text(state, selection);
+        let (paragraph, start, end) = spans[0];
         let chapter = state.chapters.iter().rev()
-            .find(|chapter| chapter.paragraph <= selection.paragraph)
+            .find(|chapter| chapter.paragraph <= paragraph)
             .map(|chapter| chapter.title.clone()).unwrap_or_else(|| "正文".to_owned());
         state.notes.annotations.push(Annotation {
             book,
             book_title: state.title.clone(),
             created_at_epoch: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_secs()).unwrap_or(0),
-            paragraph: selection.paragraph,
+            paragraph,
             start,
             end,
             text,
             note: note.trim().to_owned(),
             chapter,
+            spans: spans[1..].iter().map(|&(paragraph, start, end)| AnnotationSpan {
+                paragraph, start, end,
+            }).collect(),
         });
         state.notes.save();
         state.selection = None;
@@ -1769,7 +1918,7 @@ unsafe fn find_next(hwnd: HWND, query: &str) -> bool {
                 .and_then(|text| text.windows(needle.len()).position(|window| window == needle.as_slice())) {
                 let start = start_utf16 + relative;
                 let end = start + needle.len();
-                state.selection = Some(TextSelection { paragraph, anchor: start, focus: end });
+                state.selection = Some(TextSelection { anchor_paragraph: paragraph, anchor: start, focus_paragraph: paragraph, focus: end });
                 state.search_paragraph = paragraph;
                 state.search_offset = end;
                 state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
@@ -1794,13 +1943,13 @@ unsafe fn find_previous(hwnd: HWND, query: &str) -> bool {
         let Some(state) = binding.as_mut() else { return false; };
         if state.paragraphs.is_empty() { return false; }
         if state.offsets_dirty { rebuild_offsets(state); }
-        let current_paragraph = state.selection.map(|item| item.paragraph).unwrap_or_else(|| {
+        let current_paragraph = state.selection.map(|item| item.start().0).unwrap_or_else(|| {
             let logical = (state.scroll_y - state.config.margin_top).max(0.0);
             state.offsets.partition_point(|offset| *offset <= logical)
                 .saturating_sub(1).min(state.paragraphs.len() - 1)
         });
         let current_offset = state.selection.filter(|_| state.search_query == query)
-            .map(|item| item.range().0).unwrap_or(usize::MAX);
+            .map(|item| item.start().1).unwrap_or(usize::MAX);
         state.search_query = query.to_owned();
         let count = state.paragraphs.len();
         for step in 0..=count {
@@ -1811,7 +1960,7 @@ unsafe fn find_previous(hwnd: HWND, query: &str) -> bool {
             let limit = if step == 0 { current_offset.min(source.len()) } else { source.len() };
             if let Some(start) = source[..limit].windows(needle.len())
                 .rposition(|window| window == needle.as_slice()) {
-                state.selection = Some(TextSelection { paragraph, anchor: start, focus: start + needle.len() });
+                state.selection = Some(TextSelection { anchor_paragraph: paragraph, anchor: start, focus_paragraph: paragraph, focus: start + needle.len() });
                 state.search_paragraph = paragraph;
                 state.search_offset = start + needle.len();
                 state.scroll_y = state.offsets.get(paragraph).copied().unwrap_or(0.0);
@@ -2083,14 +2232,23 @@ unsafe fn populate_settings(window: HWND, kind: usize) -> Result<()> {
     let config = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.config.clone()).unwrap_or_default());
     match kind {
         401 => unsafe {
-            edit(window, "正文字体", &config.font_face, 24, 1001)?;
-            edit(window, "字号（像素）", &format!("{:.1}", config.font_size), 60, 1002)?;
-            create_control(window, w!("STATIC"), "文字颜色", WS_CHILD | WS_VISIBLE, 24, 99, 180, 24, 0)?;
-            create_control(window, w!("EDIT"), &format!("#{:06X}", config.text_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 96, 150, 27, 1003)?;
-            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 375, 95, 85, 29, 1021)?;
-            create_control(window, w!("STATIC"), "背景颜色", WS_CHILD | WS_VISIBLE, 24, 135, 180, 24, 0)?;
-            create_control(window, w!("EDIT"), &format!("#{:06X}", config.background_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 132, 150, 27, 1004)?;
-            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 375, 131, 85, 29, 1022)?;
+            create_control(window, w!("STATIC"), "正文字体", WS_CHILD | WS_VISIBLE, 24, 27, 135, 24, 0)?;
+            create_control(window, w!("EDIT"), &config.font_face, WS_CHILD | WS_VISIBLE | WS_BORDER |
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32), 170, 24, 180, 27, 1001)?;
+            create_control(window, w!("BUTTON"), "选择字体…", WS_CHILD | WS_VISIBLE, 360, 23, 100, 29, 1020)?;
+            create_control(window, w!("STATIC"), "字号（像素）", WS_CHILD | WS_VISIBLE, 24, 63, 135, 24, 0)?;
+            create_control(window, w!("EDIT"), &format!("{:.1}", config.font_size), WS_CHILD | WS_VISIBLE | WS_BORDER |
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32), 170, 60, 120, 27, 1002)?;
+            create_control(window, w!("STATIC"), &font_style_label(config.font_weight, config.font_italic),
+                WS_CHILD | WS_VISIBLE, 300, 63, 175, 24, 1025)?;
+            create_control(window, w!("STATIC"), "文字颜色", WS_CHILD | WS_VISIBLE, 24, 99, 135, 24, 0)?;
+            create_control(window, w!("EDIT"), &format!("#{:06X}", config.text_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 170, 96, 120, 27, 1003)?;
+            create_control(window, w!("BUTTON"), "调色板…", WS_CHILD | WS_VISIBLE, 300, 95, 75, 29, 1023)?;
+            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 385, 95, 90, 29, 1021)?;
+            create_control(window, w!("STATIC"), "背景颜色", WS_CHILD | WS_VISIBLE, 24, 135, 135, 24, 0)?;
+            create_control(window, w!("EDIT"), &format!("#{:06X}", config.background_color), WS_CHILD | WS_VISIBLE | WS_BORDER, 170, 132, 120, 27, 1004)?;
+            create_control(window, w!("BUTTON"), "调色板…", WS_CHILD | WS_VISIBLE, 300, 131, 75, 29, 1024)?;
+            create_control(window, w!("BUTTON"), "屏幕取色", WS_CHILD | WS_VISIBLE, 385, 131, 90, 29, 1022)?;
             edit(window, "行距（像素，可为负数）", &format!("{:.1}", config.line_gap), 168, 1005)?;
             edit(window, "段距（像素）", &format!("{:.1}", config.paragraph_gap), 204, 1006)?;
             edit(window, "左边距（像素）", &format!("{:.1}", config.margin_left), 240, 1007)?;
@@ -2145,9 +2303,15 @@ unsafe fn commit_settings(window: HWND, kind: usize) {
         let mut binding = slot.borrow_mut();
         let Some(state) = binding.as_mut() else { return; };
         if kind == 401 {
+            let anchor = capture_layout_anchor(state);
             let face = unsafe { control_text(window, 1001) };
             if !face.trim().is_empty() { state.config.font_face = face; }
             state.config.font_size = unsafe { control_text(window, 1002) }.parse().unwrap_or(state.config.font_size);
+            let (weight, italic) = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref()
+                .map(|context| (context.preview_font_weight, context.preview_font_italic))
+                .unwrap_or((state.config.font_weight, state.config.font_italic)));
+            state.config.font_weight = weight.clamp(100, 900);
+            state.config.font_italic = italic;
             state.config.text_color = parse_color(&unsafe { control_text(window, 1003) }, state.config.text_color);
             state.config.background_color = parse_color(&unsafe { control_text(window, 1004) }, state.config.background_color);
             state.config.line_gap = unsafe { control_text(window, 1005) }.parse().unwrap_or(state.config.line_gap);
@@ -2167,6 +2331,10 @@ unsafe fn commit_settings(window: HWND, kind: usize) {
             state.config.margin_right = state.config.margin_right.clamp(0.0, 500.0);
             state.config.margin_bottom = state.config.margin_bottom.clamp(0.0, 500.0);
             let _ = unsafe { apply_display_config(state) };
+            if let Some(anchor) = anchor {
+                restore_layout_anchor(state, anchor);
+                state.layout_anchor = Some(anchor);
+            }
         } else if kind == 402 {
             state.config.wheel_scale = unsafe { control_text(window, 1101) }.parse().unwrap_or(state.config.wheel_scale).clamp(0.05, 4.0);
             state.config.escape_hides = unsafe { IsDlgButtonChecked(window, 1102) } == BST_CHECKED.0;
@@ -2280,6 +2448,78 @@ unsafe fn open_picker(settings: HWND, edit_id: i32) {
     }
 }
 
+fn font_style_label(weight: i32, italic: bool) -> String {
+    let weight = if weight >= 700 { "粗体" } else { "常规" };
+    if italic { format!("当前字形：{weight} 斜体") } else { format!("当前字形：{weight}") }
+}
+
+unsafe fn open_system_font_dialog(settings: HWND) {
+    let face = unsafe { control_text(settings, 1001) };
+    let size = unsafe { control_text(settings, 1002) }.parse::<f32>().unwrap_or(20.0).clamp(9.0, 72.0);
+    let (weight, italic) = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref()
+        .map(|context| (context.preview_font_weight, context.preview_font_italic)).unwrap_or((400, false)));
+    let dc = unsafe { GetDC(Some(settings)) };
+    let dpi = unsafe { GetDeviceCaps(Some(dc), LOGPIXELSY) }.max(96) as f32;
+    unsafe { ReleaseDC(Some(settings), dc); }
+    let mut font = LOGFONTW::default();
+    font.lfHeight = -(size * dpi / 96.0).round() as i32;
+    font.lfWeight = weight;
+    font.lfItalic = u8::from(italic);
+    font.lfCharSet = DEFAULT_CHARSET;
+    font.lfQuality = CLEARTYPE_QUALITY;
+    let encoded: Vec<u16> = face.encode_utf16().collect();
+    let count = encoded.len().min(font.lfFaceName.len().saturating_sub(1));
+    font.lfFaceName[..count].copy_from_slice(&encoded[..count]);
+    let mut chooser = CHOOSEFONTW {
+        lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32,
+        hwndOwner: settings,
+        lpLogFont: &mut font,
+        iPointSize: (size * 7.5).round() as i32,
+        Flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_FORCEFONTEXIST | CF_LIMITSIZE,
+        nSizeMin: 7,
+        nSizeMax: 54,
+        ..Default::default()
+    };
+    if !unsafe { ChooseFontW(&mut chooser) }.as_bool() { return; }
+    let face_end = font.lfFaceName.iter().position(|value| *value == 0).unwrap_or(font.lfFaceName.len());
+    let selected_face = String::from_utf16_lossy(&font.lfFaceName[..face_end]);
+    let selected_size = (chooser.iPointSize as f32 / 7.5).clamp(9.0, 72.0);
+    SETTINGS_CONTEXT.with(|slot| if let Some(context) = slot.borrow_mut().as_mut() {
+        context.preview_font_weight = font.lfWeight.clamp(100, 900);
+        context.preview_font_italic = font.lfItalic != 0;
+    });
+    if let Ok(edit) = unsafe { GetDlgItem(Some(settings), 1001) } {
+        let value = wide_null(&selected_face);
+        unsafe { let _ = SetWindowTextW(edit, PCWSTR(value.as_ptr())); }
+    }
+    if let Ok(edit) = unsafe { GetDlgItem(Some(settings), 1002) } {
+        let value = wide_null(&format!("{selected_size:.1}"));
+        unsafe { let _ = SetWindowTextW(edit, PCWSTR(value.as_ptr())); }
+    }
+    if let Ok(label) = unsafe { GetDlgItem(Some(settings), 1025) } {
+        let value = wide_null(&font_style_label(font.lfWeight, font.lfItalic != 0));
+        unsafe { let _ = SetWindowTextW(label, PCWSTR(value.as_ptr())); }
+    }
+}
+
+unsafe fn open_system_color_dialog(settings: HWND, edit_id: i32) {
+    let current = SETTINGS_CONTEXT.with(|slot| slot.borrow().as_ref().map(|context| {
+        if edit_id == 1003 { context.preview_text_color } else { context.preview_bg_color }
+    }).unwrap_or(0xffffff));
+    let mut custom_colors = [COLORREF(0x00ff_ffff); 16];
+    let mut chooser = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: settings,
+        rgbResult: colorref(current),
+        lpCustColors: custom_colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+    if unsafe { ChooseColorW(&mut chooser) }.as_bool() {
+        unsafe { update_color_preview(settings, edit_id, rgb_from_colorref(chooser.rgbResult)); }
+    }
+}
+
 unsafe extern "system" fn settings_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
@@ -2289,7 +2529,11 @@ unsafe extern "system" fn settings_proc(window: HWND, message: u32, wparam: WPAR
         }
         WM_COMMAND => {
             let command = wparam.0 & 0xffff;
-            if command == 1021 || command == 1022 {
+            if command == 1020 {
+                unsafe { open_system_font_dialog(window); }
+            } else if command == 1023 || command == 1024 {
+                unsafe { open_system_color_dialog(window, if command == 1023 { 1003 } else { 1004 }); }
+            } else if command == 1021 || command == 1022 {
                 unsafe { open_picker(window, if command == 1021 { 1003 } else { 1004 }); }
             } else if command == 1003 || command == 1004 {
                 let current = SETTINGS_CONTEXT.with(|slot| {
@@ -2363,11 +2607,15 @@ unsafe fn open_settings(main: HWND, kind: usize) {
         unsafe { let _ = SetForegroundWindow(window); }
         return;
     }
-    let (preview_text_color, preview_bg_color) = STATE.with(|slot| {
-        slot.borrow().as_ref().map(|state| (state.config.text_color, state.config.background_color)).unwrap_or((0x2b2926, 0xf7f2e8))
+    let (preview_text_color, preview_bg_color, preview_font_weight, preview_font_italic) = STATE.with(|slot| {
+        slot.borrow().as_ref().map(|state| (
+            state.config.text_color, state.config.background_color,
+            state.config.font_weight, state.config.font_italic,
+        )).unwrap_or((0x2b2926, 0xf7f2e8, 400, false))
     });
     SETTINGS_CONTEXT.with(|slot| *slot.borrow_mut() = Some(SettingsContext {
         main, window: HWND::default(), kind, preview_text_color, preview_bg_color,
+        preview_font_weight, preview_font_italic,
     }));
     let title = match kind { 401 => "文本设置", 402 => "基本设置", _ => "按键设置" };
     let title = wide_null(title);
@@ -2429,8 +2677,13 @@ unsafe fn jump_chapter(hwnd: HWND, direction: i32) {
 unsafe fn zoom_text(hwnd: HWND, delta: f32) {
     STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
+            let anchor = capture_layout_anchor(state);
             state.config.font_size = (state.config.font_size + delta).clamp(9.0, 72.0);
             let _ = unsafe { apply_display_config(state) };
+            if let Some(anchor) = anchor {
+                restore_layout_anchor(state, anchor);
+                state.layout_anchor = Some(anchor);
+            }
             let _ = state.config.save();
         }
     });
@@ -2548,7 +2801,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     let Some(state) = binding.as_mut() else { return false; };
                     if !state.annotation_mode { return false; }
                     let Some((paragraph, offset)) = (unsafe { text_hit_at(state, x, y) }) else { return false; };
-                    state.selection = Some(TextSelection { paragraph, anchor: offset, focus: offset });
+                    state.selection = Some(TextSelection { anchor_paragraph: paragraph, anchor: offset, focus_paragraph: paragraph, focus: offset });
                     state.selecting = true;
                     true
                 });
@@ -2565,8 +2818,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 if state.annotation_mode && state.selecting {
                     if let Some((paragraph, offset)) = unsafe { text_hit_at(state, x, y) }
                         && let Some(selection) = state.selection.as_mut()
-                        && paragraph == selection.paragraph
-                    { selection.focus = offset; }
+                    {
+                        selection.focus_paragraph = paragraph;
+                        selection.focus = offset;
+                    }
                     (true, None)
                 } else {
                     (false, annotation_at(state, x, y))
@@ -2904,4 +3159,56 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_paragraph_selection_keeps_offsets() {
+        let forward = TextSelection { anchor_paragraph: 3, anchor: 5, focus_paragraph: 3, focus: 9 };
+        let backward = TextSelection { anchor_paragraph: 3, anchor: 9, focus_paragraph: 3, focus: 5 };
+        assert_eq!(forward.start(), (3, 5));
+        assert_eq!(forward.end(), (3, 9));
+        assert_eq!(backward.start(), (3, 5));
+        assert_eq!(backward.end(), (3, 9));
+        assert_eq!(selection_spans(forward, |_| 100), vec![(3, 5, 9)]);
+        assert_eq!(selection_spans(backward, |_| 100), vec![(3, 5, 9)]);
+        assert_eq!(forward.range_in(3), Some((5, 9)));
+        assert_eq!(forward.range_in(2), None);
+        assert_eq!(forward.range_in(4), None);
+    }
+
+    #[test]
+    fn cross_paragraph_selection_expands_to_spans() {
+        let selection = TextSelection { anchor_paragraph: 1, anchor: 4, focus_paragraph: 3, focus: 2 };
+        let len = |p: usize| match p { 1 => 10, 2 => 8, 3 => 12, _ => 0 };
+        assert_eq!(selection.start(), (1, 4));
+        assert_eq!(selection.end(), (3, 2));
+        assert_eq!(selection_spans(selection, len), vec![(1, 4, 10), (2, 0, 8), (3, 0, 2)]);
+        assert_eq!(selection.range_in(1), Some((4, usize::MAX)));
+        assert_eq!(selection.range_in(2), Some((0, usize::MAX)));
+        assert_eq!(selection.range_in(3), Some((0, 2)));
+        assert_eq!(selection.range_in(4), None);
+    }
+
+    #[test]
+    fn cross_paragraph_selection_reversed() {
+        let selection = TextSelection { anchor_paragraph: 3, anchor: 2, focus_paragraph: 1, focus: 4 };
+        assert_eq!(selection_spans(selection, |_| 100), vec![(1, 4, 100), (2, 0, 100), (3, 0, 2)]);
+    }
+
+    #[test]
+    fn selection_ending_at_paragraph_start_drops_last_span() {
+        let selection = TextSelection { anchor_paragraph: 1, anchor: 4, focus_paragraph: 2, focus: 0 };
+        assert_eq!(selection_spans(selection, |p| if p == 1 { 10 } else { 8 }), vec![(1, 4, 10)]);
+    }
+
+    #[test]
+    fn empty_selection_produces_no_spans() {
+        let selection = TextSelection { anchor_paragraph: 0, anchor: 3, focus_paragraph: 0, focus: 3 };
+        assert!(selection.is_empty());
+        assert!(selection_spans(selection, |_| 100).is_empty());
+    }
 }

@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnnotationSpan {
+    pub paragraph: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Annotation {
     pub book: String,
@@ -13,6 +20,17 @@ pub struct Annotation {
     pub text: String,
     pub note: String,
     pub chapter: String,
+    /// 跨段落批注时，除主区间（paragraph/start/end）外的其余段落区间。
+    /// 旧数据没有该字段时为空，退化为单段落批注。
+    pub spans: Vec<AnnotationSpan>,
+}
+
+impl Annotation {
+    /// 批注覆盖的所有段落区间：主区间 + 额外跨段区间。
+    pub fn spans(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        std::iter::once((self.paragraph, self.start, self.end))
+            .chain(self.spans.iter().map(|span| (span.paragraph, span.start, span.end)))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
