@@ -31,3 +31,6 @@
 Thumbs.db
 Desktop.ini
 
+
+# 仅保留在 Gitee，不随 GitHub 分支发布
+/LICENSE
