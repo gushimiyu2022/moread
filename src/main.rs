@@ -31,8 +31,7 @@ use windows::{
                 DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_WORD_WRAPPING_NO_WRAP,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
-                IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
-                DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC,
+                IDWriteTextFormat, IDWriteTextLayout,
                 DWRITE_HIT_TEST_METRICS,
             },
             Dwm::{
@@ -214,7 +213,6 @@ struct ReaderState {
     text_format: IDWriteTextFormat,
     toc_format: IDWriteTextFormat,
     progress_format: IDWriteTextFormat,
-    rendering_params: IDWriteRenderingParams,
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     toc_brush: Option<ID2D1SolidColorBrush>,
@@ -476,15 +474,6 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
         format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         format
     };
-    let rendering_params = unsafe {
-        dwrite_factory.CreateCustomRenderingParams(
-            2.2,
-            0.72,
-            1.0,
-            DWRITE_PIXEL_GEOMETRY_RGB,
-            DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC,
-        )?
-    };
     let mut state = ReaderState {
         d2d_factory,
         dwrite_factory,
@@ -492,7 +481,6 @@ unsafe fn initialize_state(config: AppConfig) -> Result<ReaderState> {
         text_format,
         toc_format,
         progress_format,
-        rendering_params,
         target: None,
         brush: None,
         toc_brush: None,
@@ -1231,7 +1219,6 @@ unsafe fn ensure_target(state: &mut ReaderState, hwnd: HWND, width: u32, height:
         // DirectWrite still renders directly to the monitor's real pixel grid.
         target.SetDpi(96.0, 96.0);
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-        target.SetTextRenderingParams(&state.rendering_params);
     }
     let brush = unsafe {
         target.CreateSolidColorBrush(
