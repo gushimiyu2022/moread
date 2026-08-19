@@ -58,6 +58,7 @@ use windows::{
         },
         UI::Shell::{
             DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+            ITaskbarList, TaskbarList,
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
             NOTIFYICONDATAW,
         },
@@ -83,15 +84,17 @@ use windows::{
             SB_VERT,
             BS_AUTOCHECKBOX, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, SW_HIDE, SW_SHOW,
             SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            HWND_NOTOPMOST, SC_MINIMIZE, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_NOZORDER,
             SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_SETFONT,
+            WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+            WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_KILLFOCUS, WM_SETFONT,
             WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
             WM_MOUSEWHEEL,
             WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
             WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SIZE,
-            WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION,
+            WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION,
             WM_TIMER, TPM_NONOTIFY, TPM_RECURSE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_BORDER, WS_CHILD,
             WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -556,7 +559,9 @@ fn set_document(state: &mut ReaderState, document: BookDocument) {
 
 unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
     let was_frameless = STATE.with(|slot| {
-        slot.borrow().as_ref().map(|state| state.config.frameless).unwrap_or(!enabled)
+        slot.borrow().as_ref().map(|state| {
+            state.config.frameless
+        }).unwrap_or(!enabled)
     });
     let mut old_client = RECT::default();
     let mut old_origin = POINT::default();
@@ -592,8 +597,8 @@ unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
         );
         SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
         let _ = SetWindowPos(
-            hwnd, None, 0, 0, 0, 0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
         if !enabled {
             let _ = DrawMenuBar(hwnd);
@@ -633,17 +638,27 @@ unsafe fn set_frameless(hwnd: HWND, enabled: bool, preserve_client: bool) {
 }
 
 unsafe fn apply_taskbar_visibility(hwnd: HWND, hidden: bool) {
+    // Keep the main window a normal app window. WS_EX_TOOLWINDOW changes its
+    // activation/minimize semantics and can make it follow unrelated shell
+    // window changes. ITaskbarList controls only the taskbar button.
     let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    if hidden {
-        style |= WS_EX_TOOLWINDOW.0;
-        style &= !WS_EX_APPWINDOW.0;
-    } else {
-        style &= !WS_EX_TOOLWINDOW.0;
-        style |= WS_EX_APPWINDOW.0;
-    }
+    style &= !WS_EX_TOOLWINDOW.0;
+    style |= WS_EX_APPWINDOW.0;
     unsafe {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        // Taskbar visibility and border visibility never imply always-on-top.
+        let _ = SetWindowPos(
+            hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList>(
+            &TaskbarList, None, CLSCTX_INPROC_SERVER,
+        ) {
+            if taskbar.HrInit().is_ok() {
+                if hidden { let _ = taskbar.DeleteTab(hwnd); }
+                else { let _ = taskbar.AddTab(hwnd); }
+            }
+        }
     }
 }
 
@@ -2864,6 +2879,41 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             unsafe { persist_state(hwnd); }
             LRESULT(0)
         }
+        WM_SYSCOMMAND => {
+            let suppress_external_minimize = STATE.with(|slot| slot.borrow().as_ref()
+                .map(|state| state.config.frameless).unwrap_or(false));
+            if suppress_external_minimize && (wparam.0 & 0xfff0) == SC_MINIMIZE as usize {
+                // A tray-managed window must not be minimized as a side effect
+                // of shell/group actions. Explicit hiding still uses the tray
+                // path and therefore remains available.
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.mouse_left_down = false;
+                        state.mouse_right_down = false;
+                        state.mouse_chord_triggered = false;
+                    }
+                });
+                unsafe { dismiss_annotation_tooltip(); }
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.mouse_left_down = false;
+                    state.mouse_right_down = false;
+                    state.mouse_chord_triggered = false;
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_MOUSEWHEEL => {
             unsafe { wheel(hwnd, wparam, lparam) };
             LRESULT(0)
@@ -2874,7 +2924,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 let Some(state) = binding.as_mut() else { return false; };
                 state.mouse_left_down = true;
                 mark_reading_activity(state);
-                let hide = state.config.both_buttons_hide && state.mouse_right_down;
+                // The cached flag alone can become stale when the corresponding
+                // button-up is delivered to another application. Confirm the
+                // physical button state before treating this as a chord.
+                let right_is_physically_down = unsafe { GetKeyState(0x02) } < 0;
+                let hide = state.config.both_buttons_hide
+                    && state.mouse_right_down
+                    && right_is_physically_down;
                 if hide {
                     state.mouse_left_down = false;
                     state.mouse_right_down = false;
@@ -2926,7 +2982,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 let mut binding = slot.borrow_mut();
                 let Some(state) = binding.as_mut() else { return false; };
                 state.mouse_right_down = true;
-                let hide = state.config.both_buttons_hide && state.mouse_left_down;
+                let left_is_physically_down = unsafe { GetKeyState(0x01) } < 0;
+                let hide = state.config.both_buttons_hide
+                    && state.mouse_left_down
+                    && left_is_physically_down;
                 if hide {
                     state.mouse_left_down = false;
                     state.mouse_right_down = false;
