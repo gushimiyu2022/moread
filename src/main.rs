@@ -287,6 +287,7 @@ struct PickerContext {
 struct AnnotationDialogContext {
     main: HWND,
     selection: TextSelection,
+    edit_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1800,6 +1801,7 @@ unsafe fn update_annotation_tooltip(hwnd: HWND, annotation_index: Option<usize>)
     let (old, note) = STATE.with(|slot| {
         let mut binding = slot.borrow_mut();
         let Some(state) = binding.as_mut() else { return (None, None); };
+        let annotation_index = if state.annotation_mode { annotation_index } else { None };
         if state.hover_annotation == annotation_index { return (None, None); }
         state.hover_annotation = annotation_index;
         let old = state.tooltip.take();
@@ -1872,6 +1874,18 @@ unsafe fn commit_annotation(selection: TextSelection, note: String) {
         });
         state.notes.save();
         state.selection = None;
+    });
+}
+
+unsafe fn update_annotation_note(index: usize, note: String) {
+    STATE.with(|slot| {
+        let mut binding = slot.borrow_mut();
+        let Some(state) = binding.as_mut() else { return; };
+        let note = note.trim();
+        if note.is_empty() || index >= state.notes.annotations.len() { return; }
+        state.notes.annotations[index].note = note.to_owned();
+        state.notes.save();
+        state.hover_annotation = None;
     });
 }
 
@@ -2125,9 +2139,9 @@ unsafe fn open_stats_dialog(main: HWND, summary: &str) {
     }
 }
 
-unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
+unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection, edit_index: Option<usize>) {
     if ANNOTATION_CONTEXT.with(|slot| slot.borrow().is_some()) { return; }
-    ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = Some(AnnotationDialogContext { main, selection }));
+    ANNOTATION_CONTEXT.with(|slot| *slot.borrow_mut() = Some(AnnotationDialogContext { main, selection, edit_index }));
     let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return; };
     let mut client = RECT::default();
     let mut origin = POINT::default();
@@ -2142,8 +2156,9 @@ unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
     let dialog_x = origin.x + content_left + (content_width - dialog_width) / 2;
     let dialog_y = origin.y + (content_height - dialog_height) / 2;
     unsafe { let _ = SendMessageW(main, 0x000A, Some(WPARAM(0)), Some(LPARAM(0))); }
+    let title = if edit_index.is_some() { w!("修改批注") } else { w!("添加批注") };
     if unsafe { CreateWindowExW(
-        WINDOW_EX_STYLE::default(), w!("MoreadAnnotationWindow"), w!("添加批注"),
+        WINDOW_EX_STYLE::default(), w!("MoreadAnnotationWindow"), title,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         dialog_x, dialog_y, dialog_width, dialog_height, Some(main), None, Some(HINSTANCE(module.0)), None,
     ) }.is_err() {
@@ -2155,9 +2170,18 @@ unsafe fn open_annotation_dialog(main: HWND, selection: TextSelection) {
 unsafe extern "system" fn annotation_dialog_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
-            let selection = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.selection));
-            let preview = selection.map(|selection| STATE.with(|slot| {
-                slot.borrow().as_ref().map(|state| selected_text(state, selection)).unwrap_or_default()
+            let context = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref()
+                .map(|item| (item.selection, item.edit_index)));
+            let (preview, initial_note) = context.map(|(selection, edit_index)| STATE.with(|slot| {
+                let binding = slot.borrow();
+                let Some(state) = binding.as_ref() else { return (String::new(), String::new()); };
+                if let Some(index) = edit_index
+                    && let Some(annotation) = state.notes.annotations.get(index)
+                {
+                    (annotation.text.clone(), annotation.note.clone())
+                } else {
+                    (selected_text(state, selection), String::new())
+                }
             })).unwrap_or_default();
             let mut client = RECT::default();
             unsafe { let _ = GetClientRect(window, &mut client); }
@@ -2177,7 +2201,7 @@ unsafe extern "system" fn annotation_dialog_proc(window: HWND, message: u32, wpa
                 );
                 let _ = create_control(window, w!("STATIC"), "批注内容", WS_CHILD | WS_VISIBLE, 12, note_label_y, (width - 24).max(80), 20, 0);
                 let _ = create_control(
-                    window, w!("EDIT"), "",
+                    window, w!("EDIT"), &initial_note,
                     WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
                         windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32),
                     12, note_edit_y, (width - 24).max(80), edit_height, 2101,
@@ -2191,8 +2215,12 @@ unsafe extern "system" fn annotation_dialog_proc(window: HWND, message: u32, wpa
             match wparam.0 & 0xffff {
                 1 => {
                     let note = unsafe { control_text(window, 2101) };
-                    let selection = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref().map(|item| item.selection));
-                    if let Some(selection) = selection { unsafe { commit_annotation(selection, note); } }
+                    let context = ANNOTATION_CONTEXT.with(|slot| slot.borrow().as_ref()
+                        .map(|item| (item.selection, item.edit_index)));
+                    if let Some((selection, edit_index)) = context {
+                        if let Some(index) = edit_index { unsafe { update_annotation_note(index, note); } }
+                        else { unsafe { commit_annotation(selection, note); } }
+                    }
                     unsafe { let _ = DestroyWindow(window); }
                 }
                 2 => unsafe { let _ = DestroyWindow(window); },
@@ -2230,16 +2258,32 @@ unsafe fn show_text_context_menu(hwnd: HWND, x: i32, y: i32) {
         }
         if annotation.is_some() {
             if selection.is_some() { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!("")); }
-            let _ = AppendMenuW(menu, MF_STRING, 3, w!("删除批注"));
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("修改批注…"));
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("删除批注"));
         }
         let mut point = POINT { x, y }; let _ = ClientToScreen(hwnd, &mut point);
         let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             point.x, point.y, None, hwnd, None).0 as usize;
         let _ = DestroyMenu(menu);
         match command {
-            1 => if let Some(selection) = selection { open_annotation_dialog(hwnd, selection); },
+            1 => if let Some(selection) = selection { open_annotation_dialog(hwnd, selection, None); },
             2 => add_bookmark(hwnd, selection),
             3 => if let Some(index) = annotation {
+                let selection = STATE.with(|slot| slot.borrow().as_ref()
+                    .and_then(|state| state.notes.annotations.get(index))
+                    .map(|item| {
+                        let last = item.spans.last().map(|span| (span.paragraph, span.end))
+                            .unwrap_or((item.paragraph, item.end));
+                        TextSelection {
+                            anchor_paragraph: item.paragraph,
+                            anchor: item.start,
+                            focus_paragraph: last.0,
+                            focus: last.1,
+                        }
+                    }));
+                if let Some(selection) = selection { open_annotation_dialog(hwnd, selection, Some(index)); }
+            },
+            4 => if let Some(index) = annotation {
                 STATE.with(|slot| if let Some(state) = slot.borrow_mut().as_mut() {
                     if index < state.notes.annotations.len() { state.notes.annotations.remove(index); state.notes.save(); }
                     state.hover_annotation = None;
@@ -2969,8 +3013,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                         selection.focus = offset;
                     }
                     (true, None)
-                } else {
+                } else if state.annotation_mode {
                     (false, annotation_at(state, x, y))
+                } else {
+                    (false, None)
                 }
             });
             if selecting { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
