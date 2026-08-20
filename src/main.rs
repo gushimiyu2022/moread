@@ -15,7 +15,7 @@ use stats::ReadingStats;
 use windows::{
     core::{w, BOOL, PCWSTR, PWSTR, Result},
     Win32::{
-        Foundation::{GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{GlobalFree, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
                 Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U}, D2D1CreateFactory,
@@ -53,7 +53,9 @@ use windows::{
         },
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             LibraryLoader::GetModuleHandleW,
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Threading::CreateMutexW,
         },
         UI::Shell::{
@@ -797,9 +799,39 @@ unsafe fn restore_from_tray(hwnd: HWND) {
         }
     });
     unsafe {
+        // instant_hide disables DWM transitions to avoid the closing animation.
+        // Restore the normal compositor state before showing the window again.
+        let enable_transitions: i32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &enable_transitions as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&enable_transitions) as u32,
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if frameless { set_frameless(hwnd, true, false); }
         let _ = SetForegroundWindow(hwnd);
+        if frameless {
+            set_frameless(hwnd, true, false);
+        } else {
+            // A hidden framed window can retain a stale client/non-client seam
+            // until the next mouse activation. Rebuild both regions now so the
+            // reader never briefly looks like a bordered child window.
+            let policy = DWMNCRP_USEWINDOWSTYLE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &policy as *const _ as *const core::ffi::c_void,
+                std::mem::size_of_val(&policy) as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = DrawMenuBar(hwnd);
+            resize(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = DwmFlush();
+        }
     }
 }
 
@@ -1805,7 +1837,8 @@ unsafe fn update_annotation_tooltip(hwnd: HWND, annotation_index: Option<usize>)
         if state.hover_annotation == annotation_index { return (None, None); }
         state.hover_annotation = annotation_index;
         let old = state.tooltip.take();
-        let note = annotation_index.and_then(|index| state.notes.annotations.get(index).map(|item| item.note.clone()));
+        let note = annotation_index.and_then(|index| state.notes.annotations.get(index)
+            .map(|item| item.note.clone()).filter(|note| !note.trim().is_empty()));
         (old, note)
     });
     if let Some(old) = old { unsafe { let _ = DestroyWindow(old); } }
@@ -1842,11 +1875,19 @@ fn annotation_at(state: &mut ReaderState, x: i32, y: i32) -> Option<usize> {
 }
 
 unsafe fn commit_annotation(selection: TextSelection, note: String) {
+    unsafe { commit_annotation_value(selection, note, false); }
+}
+
+unsafe fn commit_underline(selection: TextSelection) {
+    unsafe { commit_annotation_value(selection, String::new(), true); }
+}
+
+unsafe fn commit_annotation_value(selection: TextSelection, note: String, allow_empty: bool) {
     STATE.with(|slot| {
         let mut binding = slot.borrow_mut();
         let Some(state) = binding.as_mut() else { return; };
         let Some(book) = book_key(state) else { return; };
-        if note.trim().is_empty() { return; }
+        if !allow_empty && note.trim().is_empty() { return; }
         let paragraph_len = |paragraph: usize| {
             state.paragraphs.get(paragraph).map(|item| item.source.encode_utf16().count()).unwrap_or(0)
         };
@@ -1887,6 +1928,35 @@ unsafe fn update_annotation_note(index: usize, note: String) {
         state.notes.save();
         state.hover_annotation = None;
     });
+}
+
+unsafe fn copy_selection_to_clipboard(hwnd: HWND, selection: TextSelection) {
+    let text = STATE.with(|slot| slot.borrow().as_ref()
+        .map(|state| selected_text(state, selection)).unwrap_or_default());
+    if text.is_empty() { return; }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let Ok(memory) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>()) }) else { return; };
+    let target = unsafe { GlobalLock(memory) } as *mut u16;
+    if target.is_null() {
+        unsafe { let _ = GlobalFree(Some(memory)); }
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+        let _ = GlobalUnlock(memory);
+    }
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        unsafe { let _ = GlobalFree(Some(memory)); }
+        return;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        // CF_UNICODETEXT is a stable Win32 clipboard format identifier (13).
+        if SetClipboardData(13, Some(HANDLE(memory.0))).is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 unsafe fn jump_to_percent(hwnd: HWND, value: &str) -> bool {
@@ -2254,6 +2324,8 @@ unsafe fn show_text_context_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         if selection.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("批注…"));
+            let _ = AppendMenuW(menu, MF_STRING, 6, w!("划线"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("复制"));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("书签"));
         }
         if annotation.is_some() {
@@ -2268,6 +2340,11 @@ unsafe fn show_text_context_menu(hwnd: HWND, x: i32, y: i32) {
         match command {
             1 => if let Some(selection) = selection { open_annotation_dialog(hwnd, selection, None); },
             2 => add_bookmark(hwnd, selection),
+            5 => if let Some(selection) = selection { copy_selection_to_clipboard(hwnd, selection); },
+            6 => if let Some(selection) = selection {
+                commit_underline(selection);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            },
             3 => if let Some(index) = annotation {
                 let selection = STATE.with(|slot| slot.borrow().as_ref()
                     .and_then(|state| state.notes.annotations.get(index))
