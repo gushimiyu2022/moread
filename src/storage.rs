@@ -1,7 +1,9 @@
 use std::{fs, path::PathBuf};
 
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 

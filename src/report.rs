@@ -10,7 +10,8 @@ pub fn generate(stats: &mut ReadingStats, notes: &NotesStore) -> Result<PathBuf,
         "annotations": notes.annotations,
         "bookmarks": notes.bookmarks,
     });
-    let json = serde_json::to_string(&payload).map_err(|error| error.to_string())?
+    let json = serde_json::to_string(&payload)
+        .map_err(|error| error.to_string())?
         .replace("</", "<\\/");
     let html = TEMPLATE.replace("__REPORT_DATA__", &json);
     let path = crate::storage::backend_file("moread-reading-report.html");
@@ -21,7 +22,10 @@ pub fn generate(stats: &mut ReadingStats, notes: &NotesStore) -> Result<PathBuf,
 fn now_text() -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let time = unsafe { GetLocalTime() };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute)
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute
+    )
 }
 
 const TEMPLATE: &str = r#"<!doctype html>
@@ -71,8 +75,11 @@ mod tests {
         stats.add_second("report-test.epub");
         let mut notes = NotesStore::default();
         notes.annotations.push(Annotation {
-            book: "report-test.epub".into(), book_title: "报告测试书".into(),
-            text: "选中的原文".into(), note: "这里是批注".into(), chapter: "第一章".into(),
+            book: "report-test.epub".into(),
+            book_title: "报告测试书".into(),
+            text: "选中的原文".into(),
+            note: "这里是批注".into(),
+            chapter: "第一章".into(),
             ..Default::default()
         });
         let path = generate(&mut stats, &notes).expect("report should be generated");

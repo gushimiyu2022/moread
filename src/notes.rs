@@ -28,8 +28,11 @@ pub struct Annotation {
 impl Annotation {
     /// 批注覆盖的所有段落区间：主区间 + 额外跨段区间。
     pub fn spans(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-        std::iter::once((self.paragraph, self.start, self.end))
-            .chain(self.spans.iter().map(|span| (span.paragraph, span.start, span.end)))
+        std::iter::once((self.paragraph, self.start, self.end)).chain(
+            self.spans
+                .iter()
+                .map(|span| (span.paragraph, span.start, span.end)),
+        )
     }
 }
 
@@ -54,13 +57,18 @@ pub struct NotesStore {
 
 impl Default for NotesStore {
     fn default() -> Self {
-        Self { schema_version: 1, annotations: Vec::new(), bookmarks: Vec::new() }
+        Self {
+            schema_version: 1,
+            annotations: Vec::new(),
+            bookmarks: Vec::new(),
+        }
     }
 }
 
 impl NotesStore {
     pub fn load() -> Self {
-        read_store(&data_path()).or_else(|| read_store(&backup_path()))
+        read_store(&data_path())
+            .or_else(|| read_store(&backup_path()))
             .unwrap_or_default()
     }
 
@@ -69,7 +77,9 @@ impl NotesStore {
             let path = data_path();
             let temporary = path.with_extension("json.tmp");
             if fs::write(&temporary, text).is_ok() {
-                if path.exists() { let _ = fs::copy(&path, backup_path()); }
+                if path.exists() {
+                    let _ = fs::copy(&path, backup_path());
+                }
                 if fs::rename(&temporary, &path).is_err() {
                     let _ = fs::copy(&temporary, &path);
                     let _ = fs::remove_file(temporary);
@@ -80,11 +90,15 @@ impl NotesStore {
 }
 
 fn read_store(path: &std::path::Path) -> Option<NotesStore> {
-    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn data_path() -> PathBuf {
     crate::storage::backend_file("moread-library.json")
 }
 
-fn backup_path() -> PathBuf { crate::storage::backend_file("moread-library.json.bak") }
+fn backup_path() -> PathBuf {
+    crate::storage::backend_file("moread-library.json.bak")
+}
