@@ -67,8 +67,14 @@ impl NotesStore {
     pub fn save(&self) {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             let path = data_path();
-            if path.exists() { let _ = fs::copy(&path, backup_path()); }
-            let _ = fs::write(path, text);
+            let temporary = path.with_extension("json.tmp");
+            if fs::write(&temporary, text).is_ok() {
+                if path.exists() { let _ = fs::copy(&path, backup_path()); }
+                if fs::rename(&temporary, &path).is_err() {
+                    let _ = fs::copy(&temporary, &path);
+                    let _ = fs::remove_file(temporary);
+                }
+            }
         }
     }
 }

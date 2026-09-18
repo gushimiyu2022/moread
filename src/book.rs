@@ -20,12 +20,55 @@ pub struct BookDocument {
     pub path: PathBuf,
     pub paragraphs: Vec<BookBlock>,
     pub chapters: Vec<Chapter>,
+    pub link_targets: HashMap<String, usize>,
 }
 
 #[derive(Clone, Debug)]
 pub enum BookBlock {
-    Text(String),
+    Text { value: String, role: TextRole, styles: Vec<InlineStyleSpan>, links: Vec<LinkSpan> },
     Image { bytes: Vec<u8>, alt: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InlineStyleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: InlineStyle,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LinkSpan {
+    pub start: usize,
+    pub end: usize,
+    pub target: String,
+    pub footnote: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextRole {
+    #[default]
+    Normal,
+    ActTitle,
+    SceneTitle,
+    Dialogue { speaker_end: usize },
+    StageDirection,
+    CastHeading,
+    CastEntry,
+    Verse,
+}
+
+fn text_block(value: impl Into<String>) -> BookBlock {
+    BookBlock::Text { value: value.into(), role: TextRole::Normal, styles: Vec::new(), links: Vec::new() }
 }
 
 pub fn load_book(path: &Path) -> Result<BookDocument, String> {
@@ -94,15 +137,157 @@ fn normalize_text_paragraphs(text: &str) -> Vec<String> {
     result
 }
 
+fn drama_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n").replace('\r', "\n").lines()
+        .map(|line| line.trim_matches([' ', '\t', '\u{3000}']).to_owned())
+        .collect()
+}
+
+fn act_or_scene_title(value: &str) -> Option<TextRole> {
+    let value = value.trim();
+    let upper = value.to_ascii_uppercase();
+    let short = value.chars().count() <= 40;
+    if short && ((value.starts_with('第') && value.contains(['幕', '折']))
+        || upper.starts_with("ACT ") || upper == "ACT")
+    {
+        Some(TextRole::ActTitle)
+    } else if short && ((value.starts_with('第') && value.contains(['场', '景']))
+        || upper.starts_with("SCENE ") || upper == "SCENE")
+    {
+        Some(TextRole::SceneTitle)
+    } else {
+        None
+    }
+}
+
+fn is_cast_heading(value: &str) -> bool {
+    matches!(value.trim(), "剧中人物" | "人物表" | "出场人物" | "登场人物" | "角色表")
+        || matches!(value.trim().to_ascii_lowercase().as_str(), "dramatis personae" | "characters" | "cast")
+}
+
+fn is_stage_direction(value: &str) -> bool {
+    let value = value.trim();
+    if value.chars().count() > 120 { return false; }
+    (value.starts_with('（') && value.ends_with('）'))
+        || (value.starts_with('(') && value.ends_with(')'))
+        || (value.starts_with('【') && value.ends_with('】'))
+        || (value.starts_with('[') && value.ends_with(']'))
+        || value.starts_with("舞台说明")
+        || value.starts_with("场景：")
+        || value.starts_with("地点：")
+        || value.starts_with("时间：")
+}
+
+fn clean_speaker(value: &str) -> Option<String> {
+    let value = value.trim_matches([' ', '\t', '\u{3000}', '：', ':', '—', '-']);
+    let count = value.chars().count();
+    if count == 0 || count > 14 || value.chars().any(|ch| "，。！？；,.!?;“”\"()（）[]【】".contains(ch)) {
+        return None;
+    }
+    if value.ends_with(['说', '问', '道', '答']) { return None; }
+    Some(value.to_owned())
+}
+
+fn dialogue_candidate(value: &str) -> Option<(String, usize)> {
+    let value = value.trim();
+    for delimiter in ['：', ':'] {
+        if let Some(index) = value.find(delimiter) {
+            let speaker = clean_speaker(&value[..index])?;
+            if value[index + delimiter.len_utf8()..].trim().is_empty() { return None; }
+            let speaker_end = value[..index + delimiter.len_utf8()].encode_utf16().count();
+            return Some((speaker, speaker_end));
+        }
+    }
+    let mut whitespace_start = None;
+    let mut whitespace_end = None;
+    for (index, ch) in value.char_indices() {
+        if ch.is_whitespace() || ch == '\u{3000}' {
+            whitespace_start.get_or_insert(index);
+            whitespace_end = Some(index + ch.len_utf8());
+        } else if whitespace_start.is_some() {
+            break;
+        }
+    }
+    let (start, end) = (whitespace_start?, whitespace_end?);
+    let speaker = clean_speaker(&value[..start])?;
+    if value[end..].trim().is_empty() { return None; }
+    Some((speaker, value[..end].encode_utf16().count()))
+}
+
+/// Classify one logical document/chapter. It deliberately requires repeated
+/// speaker structure, so an occasional “某人说：” in a novel cannot activate
+/// drama layout.
+fn classify_drama(blocks: &mut [BookBlock]) -> bool {
+    let mut candidates = Vec::new();
+    let mut frequencies: HashMap<String, usize> = HashMap::new();
+    let mut explicit_structure = 0usize;
+    for (index, block) in blocks.iter().enumerate() {
+        let BookBlock::Text { value, role, .. } = block else { continue };
+        if *role != TextRole::Normal {
+            explicit_structure += 3;
+            continue;
+        }
+        if act_or_scene_title(value).is_some() { explicit_structure += 2; }
+        if is_cast_heading(value) { explicit_structure += 2; }
+        if let Some((speaker, end)) = dialogue_candidate(value) {
+            *frequencies.entry(speaker.clone()).or_default() += 1;
+            candidates.push((index, speaker, end));
+        }
+    }
+    let repeated: Vec<_> = candidates.iter().filter(|(_, speaker, _)| {
+        frequencies.get(speaker).copied().unwrap_or(0) >= 2
+    }).cloned().collect();
+    let distinct = repeated.iter().map(|(_, speaker, _)| speaker).collect::<HashSet<_>>().len();
+    let is_drama = (repeated.len() >= 4 && distinct >= 2)
+        || (explicit_structure >= 2 && repeated.len() >= 2)
+        || explicit_structure >= 6;
+    if !is_drama { return false; }
+
+    let mut in_cast = false;
+    let repeated_indices: HashMap<usize, usize> = repeated.into_iter()
+        .map(|(index, _, end)| (index, end)).collect();
+    for (index, block) in blocks.iter_mut().enumerate() {
+        let BookBlock::Text { value, role, .. } = block else { continue };
+        if *role != TextRole::Normal { continue; }
+        if let Some(title_role) = act_or_scene_title(value) {
+            *role = title_role;
+            in_cast = false;
+        } else if is_cast_heading(value) {
+            *role = TextRole::CastHeading;
+            in_cast = true;
+        } else if let Some(&speaker_end) = repeated_indices.get(&index) {
+            *role = TextRole::Dialogue { speaker_end };
+            in_cast = false;
+        } else if is_stage_direction(value) {
+            *role = TextRole::StageDirection;
+        } else if in_cast && !value.trim().is_empty() {
+            *role = TextRole::CastEntry;
+        }
+    }
+    true
+}
+
 fn load_txt(path: &Path) -> Result<BookDocument, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("无法读取 TXT：{error}"))?;
-    let paragraphs = normalize_text_paragraphs(&decode_text(&bytes));
+    let decoded = decode_text(&bytes);
+    let raw_lines = drama_lines(&decoded);
+    let mut drama_blocks: Vec<BookBlock> = raw_lines.iter().cloned().map(text_block).collect();
+    let detected_drama = classify_drama(&mut drama_blocks);
+    let mut paragraphs = if detected_drama {
+        drama_blocks
+    } else {
+        normalize_text_paragraphs(&decoded).into_iter().map(text_block).collect()
+    };
     if paragraphs.is_empty() {
         return Err("TXT 没有可阅读内容".into());
     }
     let mut chapters: Vec<Chapter> = paragraphs.iter().enumerate()
-        .filter(|(_, value)| looks_like_heading(value))
-        .map(|(paragraph, title)| Chapter { title: title.trim().to_owned(), paragraph, depth: 0 })
+        .filter_map(|(paragraph, block)| match block {
+            BookBlock::Text { value, role, .. } if looks_like_heading(value)
+                || matches!(role, TextRole::ActTitle | TextRole::SceneTitle) =>
+                Some(Chapter { title: value.trim().to_owned(), paragraph, depth: usize::from(matches!(role, TextRole::SceneTitle)) }),
+            _ => None,
+        })
         .collect();
     if chapters.is_empty() {
         chapters.push(Chapter { title: "正文".into(), paragraph: 0, depth: 0 });
@@ -110,8 +295,9 @@ fn load_txt(path: &Path) -> Result<BookDocument, String> {
     Ok(BookDocument {
         title: title_from_path(path),
         path: path.to_owned(),
-        paragraphs: paragraphs.into_iter().map(BookBlock::Text).collect(),
+        paragraphs: std::mem::take(&mut paragraphs),
         chapters,
+        link_targets: HashMap::new(),
     })
 }
 
@@ -229,8 +415,62 @@ fn decode_entities(value: &str) -> String {
 }
 
 enum HtmlPiece {
-    Text(String),
+    Text { value: String, role: TextRole, styles: Vec<InlineStyleSpan>, links: Vec<LinkSpan> },
     Image { source: String, alt: String },
+}
+
+#[derive(Default)]
+struct HtmlTextBuilder {
+    value: String,
+    role: TextRole,
+    styles: Vec<InlineStyleSpan>,
+    links: Vec<LinkSpan>,
+    space_pending: bool,
+}
+
+fn append_html_text(builder: &mut HtmlTextBuilder, raw: &str, style: InlineStyle, link: Option<(&str, bool)>) {
+    let decoded = decode_entities(raw);
+    let leading_space = decoded.chars().next().is_some_and(char::is_whitespace);
+    let trailing_space = decoded.chars().next_back().is_some_and(char::is_whitespace);
+    let compact = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() { builder.space_pending |= leading_space || trailing_space; return; }
+    if !builder.value.is_empty() && (builder.space_pending || leading_space) { builder.value.push(' '); }
+    let start = builder.value.encode_utf16().count();
+    builder.value.push_str(&compact);
+    let end = builder.value.encode_utf16().count();
+    if style != InlineStyle::default() { builder.styles.push(InlineStyleSpan { start, end, style }); }
+    if let Some((target, footnote)) = link {
+        builder.links.push(LinkSpan { start, end, target: target.to_owned(), footnote });
+    }
+    builder.space_pending = trailing_space;
+}
+
+fn finish_html_text(builder: &mut HtmlTextBuilder, pieces: &mut Vec<HtmlPiece>, allow_empty: bool) {
+    if !builder.value.is_empty() || allow_empty {
+        let role = if let TextRole::Dialogue { .. } = builder.role {
+            TextRole::Dialogue { speaker_end: dialogue_candidate(&builder.value).map(|(_, end)| end).unwrap_or(0) }
+        } else { builder.role };
+        pieces.push(HtmlPiece::Text {
+            value: std::mem::take(&mut builder.value), role,
+            styles: std::mem::take(&mut builder.styles), links: std::mem::take(&mut builder.links),
+        });
+    }
+    builder.role = TextRole::Normal;
+    builder.space_pending = false;
+}
+
+fn semantic_text_role(tag: &str, name: &str) -> Option<TextRole> {
+    let value = format!("{} {} {}", attribute(tag, "epub:type").unwrap_or_default(),
+        attribute(tag, "class").unwrap_or_default(), attribute(tag, "role").unwrap_or_default())
+        .to_ascii_lowercase().replace(['_', '-'], " ");
+    if value.contains("stage direction") || value.contains("stage") { Some(TextRole::StageDirection) }
+    else if value.contains("dramatis personae") || value.contains("cast heading") { Some(TextRole::CastHeading) }
+    else if value.contains("persona") || value.contains("character") { Some(TextRole::CastEntry) }
+    else if value.contains("dialogue") || value.contains("speech") || value.contains("speaker") { Some(TextRole::Dialogue { speaker_end: 0 }) }
+    else if value.contains("verse") || value.contains("z3998:line") || name == "verse" { Some(TextRole::Verse) }
+    else if value.split_whitespace().any(|part| part == "act") { Some(TextRole::ActTitle) }
+    else if value.split_whitespace().any(|part| part == "scene") { Some(TextRole::SceneTitle) }
+    else { None }
 }
 
 fn html_content(html: &str) -> (Vec<HtmlPiece>, HashMap<String, usize>) {
@@ -243,64 +483,85 @@ fn html_content(html: &str) -> (Vec<HtmlPiece>, HashMap<String, usize>) {
     }).unwrap_or(html);
     let mut pieces = Vec::new();
     let mut anchors = HashMap::new();
-    let mut current = String::new();
-    let mut tag = String::new();
-    let mut inside_tag = false;
+    let mut builder = HtmlTextBuilder::default();
+    let mut style = InlineStyle::default();
+    let mut link: Option<(String, bool)> = None;
+    let mut stack: Vec<(String, InlineStyle, Option<(String, bool)>)> = Vec::new();
     let mut hidden_depth = 0usize;
-    let flush = |current: &mut String, pieces: &mut Vec<HtmlPiece>| {
-        let decoded = decode_entities(current);
-        let compact = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !compact.is_empty() {
-            pieces.push(HtmlPiece::Text(compact));
+    let mut cursor = 0usize;
+    while let Some(found) = html[cursor..].find('<') {
+        let start = cursor + found;
+        if hidden_depth == 0 { append_html_text(&mut builder, &html[cursor..start], style, link.as_ref().map(|(a, b)| (a.as_str(), *b))); }
+        let Some(relative_end) = html[start..].find('>') else { break };
+        let end = start + relative_end + 1;
+        let tag = &html[start + 1..end - 1];
+        let normalized = tag.trim().to_ascii_lowercase();
+        let closing = normalized.starts_with('/');
+        let self_closing = normalized.ends_with('/');
+        let name = normalized.trim_start_matches('/').trim_end_matches('/').split_whitespace().next().unwrap_or("");
+
+        if !closing && let Some(id) = attribute(tag, "id").or_else(|| attribute(tag, "name")) {
+            anchors.entry(id).or_insert(pieces.len());
         }
-        current.clear();
-    };
-    for character in html.chars() {
-        if inside_tag {
-            if character == '>' {
-                inside_tag = false;
-                let normalized = tag.trim().to_ascii_lowercase();
-                let closing = normalized.starts_with('/');
-                let name = normalized.trim_start_matches('/').split_whitespace().next().unwrap_or("");
-                if !closing {
-                    if let Some(id) = attribute(&tag, "id").or_else(|| attribute(&tag, "name")) {
-                        anchors.entry(id).or_insert(pieces.len());
-                    }
-                }
-                if name == "head" || name == "script" || name == "style" {
-                    if closing { hidden_depth = hidden_depth.saturating_sub(1); } else { hidden_depth += 1; }
-                }
-                if hidden_depth == 0 && matches!(name, "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br" | "blockquote" | "section") {
-                    let empty_paragraph = closing && name == "p" && current.trim().is_empty();
-                    flush(&mut current, &mut pieces);
-                    if empty_paragraph && pieces.last().is_some_and(|piece| !matches!(piece, HtmlPiece::Text(value) if value.is_empty())) {
-                        pieces.push(HtmlPiece::Text(String::new()));
-                    }
-                }
-                if hidden_depth == 0 && !closing && name == "img"
-                    && let Some(source) = attribute(&tag, "src")
-                {
-                    flush(&mut current, &mut pieces);
-                    let alt = attribute(&tag, "alt").unwrap_or_default();
-                    pieces.push(HtmlPiece::Image { source, alt });
-                }
-                tag.clear();
+        if matches!(name, "head" | "script" | "style") {
+            if closing { hidden_depth = hidden_depth.saturating_sub(1); } else { hidden_depth += 1; }
+            cursor = end;
+            continue;
+        }
+        if hidden_depth > 0 { cursor = end; continue; }
+
+        let block = matches!(name, "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "section");
+        if block {
+            if closing {
+                let empty = name == "p" && builder.value.is_empty();
+                finish_html_text(&mut builder, &mut pieces, empty);
             } else {
-                tag.push(character);
+                finish_html_text(&mut builder, &mut pieces, false);
+                builder.role = semantic_text_role(tag, name).unwrap_or(TextRole::Normal);
             }
-        } else if character == '<' {
-            inside_tag = true;
-        } else if hidden_depth == 0 {
-            current.push(character);
+        } else if name == "br" {
+            finish_html_text(&mut builder, &mut pieces, false);
+        } else if !closing && name == "img" {
+            finish_html_text(&mut builder, &mut pieces, false);
+            if let Some(source) = attribute(tag, "src") {
+                pieces.push(HtmlPiece::Image { source, alt: attribute(tag, "alt").unwrap_or_default() });
+            }
+        } else if closing {
+            if let Some(position) = stack.iter().rposition(|(open, _, _)| open == name) {
+                let (_, previous_style, previous_link) = stack.remove(position);
+                style = previous_style;
+                link = previous_link;
+            }
+        } else {
+            stack.push((name.to_owned(), style, link.clone()));
+            match name {
+                "b" | "strong" => style.bold = true,
+                "i" | "em" | "cite" => style.italic = true,
+                "u" => style.underline = true,
+                "s" | "strike" | "del" => style.strike = true,
+                "sup" => style.superscript = true,
+                "sub" => style.subscript = true,
+                "a" => if let Some(href) = attribute(tag, "href") {
+                    let kind = attribute(tag, "epub:type").unwrap_or_default().to_ascii_lowercase();
+                    let target_hint = href.to_ascii_lowercase();
+                    link = Some((href, kind.contains("noteref") || kind.contains("footnote")
+                        || target_hint.contains("footnote") || target_hint.contains("endnote")
+                        || target_hint.split('#').next_back().is_some_and(|fragment| fragment.starts_with("fn") || fragment.starts_with("note"))));
+                },
+                _ => {}
+            }
+            if self_closing { if let Some((_, old_style, old_link)) = stack.pop() { style = old_style; link = old_link; } }
         }
+        cursor = end;
     }
-    flush(&mut current, &mut pieces);
+    if hidden_depth == 0 { append_html_text(&mut builder, &html[cursor..], style, link.as_ref().map(|(a, b)| (a.as_str(), *b))); }
+    finish_html_text(&mut builder, &mut pieces, false);
     (pieces, anchors)
 }
 
 fn html_paragraphs(html: &str) -> Vec<String> {
     html_content(html).0.into_iter().filter_map(|piece| match piece {
-        HtmlPiece::Text(value) => Some(value),
+        HtmlPiece::Text { value, .. } => Some(value),
         HtmlPiece::Image { .. } => None,
     }).collect()
 }
@@ -361,6 +622,14 @@ fn resolve_reference(base: &str, reference: &str) -> String {
         result.push_str(&percent_decode(fragment));
     }
     result
+}
+
+fn resolve_link_reference(document_path: &str, reference: &str) -> String {
+    if reference.starts_with('#') {
+        format!("{}{}", document_path, percent_decode(reference))
+    } else {
+        resolve_reference(parent_path(document_path), reference)
+    }
 }
 
 fn nav_entries(document: &str, base: &str) -> Vec<(String, String, usize)> {
@@ -497,7 +766,10 @@ fn load_epub(path: &Path) -> Result<BookDocument, String> {
         for piece in content {
             positions.push(paragraphs.len() - start);
             match piece {
-                HtmlPiece::Text(value) => paragraphs.push(BookBlock::Text(value)),
+                HtmlPiece::Text { value, role, styles, mut links } => {
+                    for link in &mut links { link.target = resolve_link_reference(&full_path, &link.target); }
+                    paragraphs.push(BookBlock::Text { value, role, styles, links });
+                }
                 HtmlPiece::Image { source, alt } => {
                     if !source.starts_with("data:") {
                         let image_path = resolve_path(html_base, &percent_decode(source.split(['#', '?']).next().unwrap_or(&source)));
@@ -506,7 +778,7 @@ fn load_epub(path: &Path) -> Result<BookDocument, String> {
                         {
                             paragraphs.push(BookBlock::Image { bytes, alt });
                         } else if !alt.trim().is_empty() {
-                            paragraphs.push(BookBlock::Text(alt));
+                            paragraphs.push(text_block(alt));
                         }
                     }
                 }
@@ -514,6 +786,7 @@ fn load_epub(path: &Path) -> Result<BookDocument, String> {
         }
         positions.push(paragraphs.len() - start);
         if paragraphs.len() == start { continue; }
+        classify_drama(&mut paragraphs[start..]);
         locations.insert(full_path.clone(), start);
         for (anchor, offset) in anchors {
             let mapped = positions.get(offset).copied().unwrap_or_else(|| positions.last().copied().unwrap_or(0));
@@ -562,6 +835,7 @@ fn load_epub(path: &Path) -> Result<BookDocument, String> {
         path: path.to_owned(),
         paragraphs,
         chapters,
+        link_targets: locations,
     })
 }
 
@@ -591,5 +865,48 @@ mod tests {
         for chapter in book.chapters.iter().take(20) {
             println!("{}{} -> {}", "  ".repeat(chapter.depth), chapter.title, chapter.paragraph);
         }
+    }
+
+    #[test]
+    fn detects_repeated_speakers_as_drama_without_a_mode_switch() {
+        let mut blocks = [
+            "第一幕", "哈姆雷特：生存还是毁灭？", "奥菲利娅：殿下。",
+            "哈姆雷特：且慢。", "奥菲利娅：我听着。", "（灯光渐暗）",
+        ].into_iter().map(text_block).collect::<Vec<_>>();
+        assert!(classify_drama(&mut blocks));
+        assert!(matches!(blocks[0], BookBlock::Text { role: TextRole::ActTitle, .. }));
+        assert!(matches!(blocks[1], BookBlock::Text { role: TextRole::Dialogue { .. }, .. }));
+        assert!(matches!(blocks[5], BookBlock::Text { role: TextRole::StageDirection, .. }));
+    }
+
+    #[test]
+    fn ordinary_narration_does_not_become_drama() {
+        let mut blocks = [
+            "张三说：今天下雨。", "他撑开雨伞，沿着街道慢慢走去。",
+            "路边的店铺已经关门。", "他没有停留。",
+        ].into_iter().map(text_block).collect::<Vec<_>>();
+        assert!(!classify_drama(&mut blocks));
+        assert!(blocks.iter().all(|block| matches!(block, BookBlock::Text { role: TextRole::Normal, .. })));
+    }
+
+    #[test]
+    fn preserves_epub_drama_semantics() {
+        let html = r#"<body><h1 epub:type="act">第二幕</h1><p class="stage-direction">（雷声）</p><p class="speech">李尔王：吹吧，风啊！</p></body>"#;
+        let pieces = html_content(html).0;
+        assert!(matches!(pieces[0], HtmlPiece::Text { role: TextRole::ActTitle, .. }));
+        assert!(matches!(pieces[1], HtmlPiece::Text { role: TextRole::StageDirection, .. }));
+        assert!(matches!(pieces[2], HtmlPiece::Text { role: TextRole::Dialogue { speaker_end }, .. } if speaker_end > 0));
+    }
+
+    #[test]
+    fn preserves_inline_styles_and_footnote_links_without_adding_spaces() {
+        let html = r##"<body><p>甲<strong>粗体</strong>，<em>斜体</em><a epub:type="noteref" href="#n1">[1]</a></p><aside id="n1">脚注正文</aside></body>"##;
+        let (pieces, anchors) = html_content(html);
+        let HtmlPiece::Text { value, styles, links, .. } = &pieces[0] else { panic!("text expected") };
+        assert_eq!(value, "甲粗体，斜体[1]");
+        assert!(styles.iter().any(|span| span.style.bold));
+        assert!(styles.iter().any(|span| span.style.italic));
+        assert!(links.iter().any(|link| link.footnote && link.target == "#n1"));
+        assert!(anchors.contains_key("n1"));
     }
 }
